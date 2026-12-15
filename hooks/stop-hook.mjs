@@ -9,7 +9,7 @@
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
-import { loadConfig } from '../lib/config.mjs';
+import { loadConfigDetailed } from '../lib/config.mjs';
 import { getDataPaths, readJsonSafe, safeFileId, writeJsonAtomic } from '../lib/paths.mjs';
 
 function pingSidecar(runtime) {
@@ -70,8 +70,8 @@ async function main() {
 
   try {
     const paths = getDataPaths();
-    const config = loadConfig(paths.configPath);
-    if (!config.enabled) {
+    const { config, exists, error } = loadConfigDetailed(paths.configPath);
+    if (error || !config.enabled) {
       process.stdout.write('{}\n');
       return;
     }
@@ -80,6 +80,7 @@ async function main() {
       conversationId,
       transcriptPath: typeof payload.transcriptPath === 'string' ? payload.transcriptPath : '',
       lastUserInput: typeof payload.lastUserInput === 'string' ? payload.lastUserInput.slice(0, 300) : '',
+      hadConfigFile: exists,
       queuedAt: Date.now(),
     });
     const runtime = readJsonSafe(paths.runtimePath, null);

@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import {
   checkProviderReadiness,
   collectConfigSecrets,
+  getConfigTargetFingerprint,
   loadConfigDetailed,
   resolvePromptRules,
   setEnabledFlag,
@@ -123,7 +124,24 @@ export function createSidecarRuntime({
     csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || '',
   });
   const stateStore = new StateStore(paths.statePath, paths.logPath, nowFn);
-  const getConfigState = () => loadConfigDetailed(paths.configPath);
+  // 统一在 Sidecar 配置入口维护配置存在性保护：曾存在过的 config.json 一旦消失，状态/测试/开关/生成全部暂停，不悄悄回落默认外部引擎
+  let seenConfigFile = existsSync(paths.configPath);
+  const getConfigState = () => {
+    const snap = loadConfigDetailed(paths.configPath);
+    if (snap.exists) {
+      seenConfigFile = true;
+      return snap;
+    }
+    if (seenConfigFile) {
+      return {
+        config: { ...snap.config, enabled: false },
+        exists: false,
+        errorCode: 'config-missing',
+        error: 'config.json 已消失，为避免回落默认外部引擎已暂停；请恢复 config.json 或重启 Sidecar',
+      };
+    }
+    return snap;
+  };
   const getPromptRules = (config) => resolvePromptRules(config, env);
   const engine = new TitleEngine({
     getConfigState,
@@ -183,10 +201,12 @@ export function createSidecarRuntime({
         }
         try {
           const item = readJsonSafe(claimed, null);
+          if (item?.hadConfigFile) seenConfigFile = true;
           if (item?.conversationId) {
             await engine.processConversation({
               conversationId: item.conversationId,
               transcriptPath: item.transcriptPath || '',
+              hadConfigFile: Boolean(item.hadConfigFile),
               force: false,
               trigger: 'stop-hook',
             });
@@ -276,6 +296,23 @@ export function createSidecarRuntime({
       return { status: 400, body: { ok: false, code: readiness.code, error: readiness.reason } };
     }
     const prompt = getPromptRules(config);
+    const startFingerprint = getConfigTargetFingerprint(config);
+    const testSecrets = collectConfigSecrets(config, env);
+    const onBeforeRequest = () => {
+      const live = getConfigState();
+      if (live.error) {
+        const err = new Error(live.error);
+        err.noRequestSent = true;
+        err.statusCode = 400;
+        throw err;
+      }
+      if (getConfigTargetFingerprint(live.config) !== startFingerprint) {
+        const err = new Error('测试期间配置已变更，已中止本次连通测试');
+        err.noRequestSent = true;
+        err.statusCode = 409;
+        throw err;
+      }
+    };
     const t0 = nowFn();
     let result;
     try {
@@ -284,11 +321,12 @@ export function createSidecarRuntime({
         targetLanguage: config.language,
         titleLength: config.titleLength,
         customRules: prompt.rules,
-      }, { env });
+      }, { env, onBeforeRequest });
     } catch (err) {
+      const status = err?.noRequestSent && (err.statusCode === 400 || err.statusCode === 409) ? err.statusCode : 502;
       return {
-        status: 502,
-        body: { ok: false, error: redactSecrets(err?.message || String(err), collectConfigSecrets(config, env)) },
+        status,
+        body: { ok: false, error: redactSecrets(err?.message || String(err), [...testSecrets, ...collectConfigSecrets(config, env)]) },
       };
     }
     return {
@@ -324,8 +362,9 @@ export function createSidecarRuntime({
     if (typeof locked !== 'boolean') return { status: 400, body: { ok: false, error: '缺少布尔字段 locked' } };
     const seq = (lockSeqByCid.get(cid) || 0) + 1;
     lockSeqByCid.set(cid, seq);
+    const revBefore = stateStore.getSessionRevision(cid);
     const patch = { userLocked: locked };
-    // 解锁时必须同步刷新当前真实标题作为手改比对基线；读取宿主失败、返回无效会话或期间有更新的锁操作时，保留原状态不盲写
+    // 解锁时必须同步刷新当前真实标题作为手改比对基线；读取宿主失败、返回无效会话、期间有并发锁操作或标题已更新时，放弃过期请求并保留原状态
     if (!locked) {
       if (!client.isConfigured()) {
         return { status: 503, body: { ok: false, error: 'Sidecar 未连接宿主服务，无法读取当前标题，已保留锁定状态' } };
@@ -339,8 +378,8 @@ export function createSidecarRuntime({
       } catch (err) {
         return { status: 502, body: { ok: false, error: `读取最新会话标题失败，已保留锁定状态：${err.message}` } };
       }
-      if (lockSeqByCid.get(cid) !== seq) {
-        return { status: 409, body: { ok: false, error: '解锁期间锁定状态已变更，已放弃过期请求' } };
+      if (lockSeqByCid.get(cid) !== seq || stateStore.getSessionRevision(cid) !== revBefore) {
+        return { status: 409, body: { ok: false, error: '解锁期间会话标题或锁定状态已变更，已放弃过期请求' } };
       }
     }
     stateStore.upsertSession(cid, patch);

@@ -79,7 +79,11 @@ test('buildTitlePrompts adapts prompt language and length tier cleanly for zh-CN
   const zh = buildTitlePrompts({ excerpt: '{}', targetLanguage: 'zh-CN', titleLength: 'short' });
   assert.ok(zh.systemPrompt.includes('简体中文'));
   assert.ok(zh.systemPrompt.includes('简短凝练'));
+  assert.ok(zh.systemPrompt.includes('中英文之间不留空格'));
   assert.ok(zh.systemPrompt.includes('<title>'));
+
+  const zhSpaced = buildTitlePrompts({ excerpt: '{}', targetLanguage: 'zh-CN', titleLength: 'short', stripCjkLatinSpace: false });
+  assert.ok(!zhSpaced.systemPrompt.includes('中英文之间不留空格'));
 
   const en = buildTitlePrompts({ excerpt: '{}', targetLanguage: 'en', titleLength: 'long' });
   assert.ok(!/[\u4e00-\u9fff]/.test(en.systemPrompt));
@@ -223,6 +227,11 @@ test('config loads xAI preset, apiKeyFile, prompt rules, invalid files and enabl
     assert.ok(!JSON.stringify(pub).includes('pa55word'));
     assert.ok(!JSON.stringify(pub).includes('gwpass'));
     assert.ok(!JSON.stringify(pub).includes('qsecret'));
+    // 缺少协议但含密码的 baseUrl 不得被 new URL 解析成自定义协议而暴露密码
+    const badBase = toPublicConfig(sanitizeConfig({ openai: { baseUrl: 'alice:Fake1000@gateway.example.invalid/v1' } }), env);
+    assert.equal(badBase.openai.baseUrl, '（无效地址）');
+    assert.ok(!JSON.stringify(badBase).includes('Fake1000'));
+    assert.ok(!JSON.stringify(badBase).includes('alice'));
 
     // 命名规范：promptFile > customPrompt > 默认；文件缺失时回退并返回错误；超过上限拒绝读取
     assert.equal(resolvePromptRules(createDefaultConfig(), env).source, 'default');
@@ -389,16 +398,91 @@ test('upstream error bodies, malformed JSON, short keys, proxy creds, and missin
       return true;
     });
 
-    // 显式 apiKeyFile 失效时拒绝发送无凭据请求（0 次请求到达上游）
+    // 显式 apiKeyFile 失效时拒绝发送无凭据请求（0 次请求到达上游），且标记 noRequestSent 不扣预算
     const beforeMissing = requestsSeen;
     const missingKeyCfg = sanitizeConfig({
       provider: 'openai-compatible',
       openai: { baseUrl: `http://127.0.0.1:${port}/v1`, model: 'm', apiKeyFile: '/nonexistent/openai.key' },
     });
-    await assert.rejects(() => generateTitle(missingKeyCfg, { excerpt: '{}', targetLanguage: 'zh-CN' }), /apiKeyFile/);
+    await assert.rejects(() => generateTitle(missingKeyCfg, { excerpt: '{}', targetLanguage: 'zh-CN' }), (err) => {
+      assert.match(err.message, /apiKeyFile/);
+      assert.equal(err.noRequestSent, true);
+      return true;
+    });
     assert.equal(requestsSeen, beforeMissing);
   } finally {
     await new Promise((r) => srv.close(r));
+  }
+});
+
+test('key rotation mid-request still redacts old key, step-down re-reads key file, DOMException timeout falls back, and format runs before truncation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-st-rot-'));
+  const keyFile = join(dir, 'rot.key');
+  try {
+    // 1. 请求期间轮换 apiKeyFile：401 回显旧密钥 A 时仍能脱敏
+    writeFileSync(keyFile, 'sk-old-rotated-AAA\n', 'utf8');
+    const rotCfg = sanitizeConfig({
+      provider: 'openai-compatible',
+      openai: { baseUrl: 'https://gw.example.invalid/v1', model: 'm', apiKeyFile: keyFile },
+    });
+    await assert.rejects(() => generateTitle(rotCfg, { excerpt: '{}', targetLanguage: 'zh-CN' }, {
+      fetchImpl: async () => {
+        writeFileSync(keyFile, 'sk-new-rotated-BBB\n', 'utf8');
+        return { ok: false, status: 401, text: async () => 'rejected key sk-old-rotated-AAA' };
+      },
+    }), (err) => {
+      assert.match(err.message, /HTTP 401/);
+      assert.ok(!err.message.includes('sk-old-rotated-AAA'));
+      return true;
+    });
+
+    // 2. 降档重试前删除 apiKeyFile：第二次尝试必须中止，不得复用旧密钥发出
+    resetThinkingParamCache();
+    writeFileSync(keyFile, 'AIza-stepdown-key\n', 'utf8');
+    let geminiCalls = 0;
+    const gemStepCfg = sanitizeConfig({
+      provider: 'gemini-api',
+      gemini: { model: 'gemini-3.5-flash-lite', apiKeyFile: keyFile, thinkingMode: 'off' },
+    });
+    await assert.rejects(() => generateTitle(gemStepCfg, { excerpt: '{}', targetLanguage: 'zh-CN' }, {
+      fetchImpl: async () => {
+        geminiCalls += 1;
+        rmSync(keyFile, { force: true });
+        return { ok: false, status: 400, text: async () => 'thinkingLevel unsupported' };
+      },
+    }), /apiKeyFile/);
+    assert.equal(geminiCalls, 1);
+
+    // 3. 原生 fetch 超时抛出只读 message 的 DOMException：不得抛 TypeError，必须正常回退到备用模型
+    let timeoutAttempts = 0;
+    const timeoutCfg = sanitizeConfig({
+      provider: 'openai-compatible',
+      titleLength: 'short',
+      stripCjkLatinSpace: true,
+      openai: { baseUrl: 'https://gw.example.invalid/v1', model: 'primary', fallbackModel: 'backup', apiKey: 'sk-test' },
+    });
+    const out = await generateTitle(timeoutCfg, { excerpt: '{}', targetLanguage: 'zh-CN' }, {
+      fetchImpl: async () => {
+        timeoutAttempts += 1;
+        if (timeoutAttempts === 1) {
+          throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        }
+        // 4. 同时验证先去中英文空格再按 short(40列) 截断：完整保留末尾的「查」
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            model: 'backup',
+            choices: [{ message: { content: '<title>问题｜桌面端应用启动 fetch failed 报错排查</title>' } }],
+          }),
+        };
+      },
+    });
+    assert.equal(timeoutAttempts, 2);
+    assert.equal(out.usedFallback, true);
+    assert.equal(out.title, '问题｜桌面端应用启动fetch failed报错排查');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -619,16 +703,18 @@ test('proxy-fetch parses Windows registry proxy, bypasses loopback, and routes H
   });
   assert.equal(directRes, null);
 
-  // 自定义代理 URL 无效时必须明确抛错，且绝不把密码带进错误文本
-  await assert.rejects(() => resolveProxyForUrl('https://generativelanguage.googleapis.com/v1beta', {
-    proxyMode: 'custom',
-    proxyUrl: 'socks5://alice:topsecret99@proxy.invalid:1080',
-  }), (err) => {
-    assert.match(err.message, /自定义代理地址无效/);
-    assert.ok(!err.message.includes('topsecret99'));
-    assert.ok(!err.message.includes('alice'));
-    return true;
-  });
+  // 自定义代理 URL 无效时必须明确抛错，且绝不把密码或用户名带进错误文本
+  for (const badProxy of ['socks5://alice:topsecret99@proxy.invalid:1080', 'alice:topsecret99@not a host']) {
+    await assert.rejects(() => resolveProxyForUrl('https://generativelanguage.googleapis.com/v1beta', {
+      proxyMode: 'custom',
+      proxyUrl: badProxy,
+    }), (err) => {
+      assert.match(err.message, /自定义代理地址无效/);
+      assert.ok(!err.message.includes('topsecret99'));
+      assert.ok(!err.message.includes('alice'));
+      return true;
+    });
+  }
 
   // 默认拒绝任何非本机远端明文 HTTP 请求（覆盖任意自定义凭据头）
   await assert.rejects(() => proxyFetch('http://example.invalid/v1/models', {

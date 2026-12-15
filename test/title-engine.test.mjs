@@ -360,7 +360,7 @@ test('config errors block even forced renames, forced renames keep newly added l
     norm.cleanup();
   }
 
-  // 短首句生成带 ｜ 标题后，不应被重新识别为宿主首句兜底
+  // 短首句生成带 ｜ 标题，或模型返回与首句完全相同的标题后，均不得在后续轮次重复调用
   const shortAuto = createHarness({ initialTitle: '', configPatch: { updateMode: 'fallback-only' } });
   try {
     writeTranscript(shortAuto.transcriptPath, [{ role: 'user', text: '实现登录功能' }]);
@@ -377,26 +377,46 @@ test('config errors block even forced renames, forced renames keep newly added l
     shortAuto.cleanup();
   }
 
-  // 配置在等待 LS 或主模型重试前损坏/消失时，立即拦截且不消耗预算
+  const sameAsRaw = createHarness({ initialTitle: '实现登录功能', configPatch: { updateMode: 'fallback-only' } });
+  try {
+    writeTranscript(sameAsRaw.transcriptPath, [{ role: 'user', text: '实现登录功能' }]);
+    sameAsRaw.setNextModelTitle('实现登录功能');
+    const r1 = await sameAsRaw.engine.processConversation({ conversationId: 'conv-1', transcriptPath: sameAsRaw.transcriptPath });
+    assert.equal(r1.action, 'skipped');
+    assert.equal(r1.reason, 'same-title');
+    assert.equal(sameAsRaw.stateStore.getSession('conv-1')?.fallbackChecked, true);
+    sameAsRaw.advanceSec(600);
+    const r2 = await sameAsRaw.engine.processConversation({ conversationId: 'conv-1', transcriptPath: sameAsRaw.transcriptPath });
+    assert.equal(r2.action, 'skipped');
+    assert.equal(r2.reason, 'already-has-title');
+    assert.equal(sameAsRaw.getModelCalls(), 1);
+  } finally {
+    sameAsRaw.cleanup();
+  }
+
+  // 配置在等待 LS 或主模型重试前损坏、消失、更换同 provider 网关或 Key 文件失效时，立即拦截且不误扣预算
   const raceDir = mkdtempSync(join(tmpdir(), 'agy-st-cfgrace-'));
   try {
     const nowMs = 1_700_000_000_000;
     const stateStore = new StateStore(join(raceDir, 'state.json'), join(raceDir, 'activity.jsonl'), () => nowMs);
     const transcriptPath = join(raceDir, 'transcript.jsonl');
     writeTranscript(transcriptPath, [{ role: 'user', text: '排查配置竞态' }]);
-    let snap = { config: { ...createDefaultConfig(), provider: 'openai-compatible', openai: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen', fallbackModel: 'qwen2', apiKey: '', apiKeyFile: '', apiKeyEnv: '', thinkingMode: 'default', extraHeaders: {} } }, exists: true, error: '' };
+    const makeCfg = (baseUrl) => ({
+      ...createDefaultConfig(),
+      provider: 'openai-compatible',
+      openai: { baseUrl, model: 'qwen', fallbackModel: 'qwen2', apiKey: '', apiKeyFile: '', apiKeyEnv: '', thinkingMode: 'default', extraHeaders: {} },
+    });
+    let snap = { config: makeCfg('http://127.0.0.1:11434/v1'), exists: true, error: '' };
     let httpAttempts = 0;
-    let corruptDuringGetConv = true;
+    let onGetConv = () => { snap = { ...snap, error: 'config.json 损坏' }; };
     const engine = new TitleEngine({
       getConfigState: () => snap,
       stateStore,
       apiClient: {
         isConfigured: () => true,
         async getConversation(cid) {
-          if (corruptDuringGetConv) {
-            corruptDuringGetConv = false;
-            snap = { ...snap, error: 'config.json 损坏' };
-          }
+          onGetConv?.();
+          onGetConv = null;
           return { id: cid, metadata: {}, annotations: {}, state: {} };
         },
         async updateTitle() {},
@@ -418,8 +438,28 @@ test('config errors block even forced renames, forced renames keep newly added l
     assert.equal(httpAttempts, 0);
     assert.equal(stateStore.getBudgetSnapshot().callsToday, 0);
 
+    // 同一 provider 更换 baseUrl（网关 A -> B）时同样拦截，防止新密钥发往旧网关
+    snap = { config: makeCfg('http://127.0.0.1:11434/v1'), exists: true, error: '' };
+    onGetConv = () => { snap = { config: makeCfg('http://127.0.0.1:11435/v1'), exists: true, error: '' }; };
+    const rSwitchGw = await engine.processConversation({ conversationId: 'conv-1', transcriptPath, force: true });
+    assert.equal(rSwitchGw.reason, 'config-changed');
+    assert.equal(httpAttempts, 0);
+    assert.equal(stateStore.getBudgetSnapshot().callsToday, 0);
+
+    // 预请求阶段 Key 文件失效（noRequestSent=true）不得扣除预算
+    snap = { config: makeCfg('http://127.0.0.1:11434/v1'), exists: true, error: '' };
+    const origImpl = engine.generateTitleImpl;
+    engine.generateTitleImpl = async () => {
+      const e = new Error('无法读取 apiKeyFile');
+      e.noRequestSent = true;
+      throw e;
+    };
+    const rNoReq = await engine.processConversation({ conversationId: 'conv-1', transcriptPath, force: true });
+    assert.equal(rNoReq.action, 'error');
+    assert.equal(stateStore.getBudgetSnapshot().callsToday, 0);
+
     // 恢复正常后再试一次：主模型记 1 笔，备用模型前因配置消失被拦截，不记第 2 笔也不发第 2 次请求
-    snap = { ...snap, error: '', exists: true };
+    engine.generateTitleImpl = origImpl;
     const rMissing = await engine.processConversation({ conversationId: 'conv-1', transcriptPath, force: true });
     assert.equal(rMissing.reason, 'config-missing');
     assert.equal(httpAttempts, 1);

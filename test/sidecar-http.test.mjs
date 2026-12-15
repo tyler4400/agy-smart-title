@@ -34,6 +34,7 @@ test('stop-hook skips when paused and queues normal Stop events when enabled', a
     writeJsonAtomic(join(dir, 'config.json'), { enabled: true, provider: 'gemini-api' });
     assert.equal((await runStopHook(dir, payload)).trim(), '{}');
     assert.deepEqual(readdirSync(join(dir, 'queue')), ['conv-hook-1.json']);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'queue', 'conv-hook-1.json'), 'utf8')).hadConfigFile, true);
 
     // 异常结束（用户中断等）不入队
     rmSync(join(dir, 'queue'), { recursive: true, force: true });
@@ -201,6 +202,18 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
     assert.equal((await pendingUnlock).status, 409);
     assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, true);
 
+    // 并发竞态 B：解锁等待 LS 期间另一端完成强制重命名，过期解锁必须被拒绝（409）且不得覆盖新标题基线
+    rt.stateStore.upsertSession('conv-b', { userLocked: true, lastAutoTitle: '旧标题' });
+    let releaseUnlockB;
+    customGetConv = () => new Promise((r) => { releaseUnlockB = r; });
+    const pendingUnlockB = post('/api/lock', { conversationId: 'conv-b', locked: false });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal((await post('/api/rename', { conversationId: 'conv-b' })).status, 200);
+    assert.equal(rt.stateStore.getSession('conv-b')?.lastAutoTitle, '实现｜Antigravity 插件架构梳理');
+    releaseUnlockB({ id: 'conv-b', annotations: { title: '旧标题' } });
+    assert.equal((await pendingUnlockB).status, 409);
+    assert.equal(rt.stateStore.getSession('conv-b')?.lastAutoTitle, '实现｜Antigravity 插件架构梳理');
+
     titles.set('conv-a', '手动调整后的标题');
     assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: false })).status, 200);
     assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, false);
@@ -336,14 +349,107 @@ test('Sidecar disables UI/API when UI_TOKEN is missing and link-uninstall preser
     assert.match(linkedCli.stdout, /provider-not-ready|ls-not-connected/);
     rmSync(repoLink, { force: true });
 
-    // 日志尾部读取起点恰好落在完整记录边界（前 1 字节为换行）时不丢弃该记录
+    // 日志尾部读取：起点落在换行符之后、恰好落在 \n 上、以及落在 CRLF 的 \r 上均不得丢弃完整记录
     const logPath = join(dir, 'boundary.jsonl');
     const firstRec = JSON.stringify({ action: 'skipped', reason: 'old' }) + '\n';
     const secondRec = JSON.stringify({ action: 'updated', title: 'x'.repeat(200) }) + '\n';
     writeFileSync(logPath, firstRec + secondRec, 'utf8');
-    const tail = readRecentActivities(logPath, 5, Buffer.byteLength(secondRec));
-    assert.equal(tail.length, 1);
-    assert.equal(tail[0].action, 'updated');
+    assert.equal(readRecentActivities(logPath, 5, Buffer.byteLength(secondRec)).length, 1);
+    assert.equal(readRecentActivities(logPath, 5, Buffer.byteLength(secondRec) + 1).length, 1);
+    const crlfPath = join(dir, 'boundary-crlf.jsonl');
+    const firstCrlf = JSON.stringify({ action: 'skipped', reason: 'old' }) + '\r\n';
+    const secondCrlf = JSON.stringify({ action: 'updated', title: 'y'.repeat(120) }) + '\r\n';
+    writeFileSync(crlfPath, firstCrlf + secondCrlf, 'utf8');
+    assert.equal(readRecentActivities(crlfPath, 5, Buffer.byteLength(secondCrlf)).length, 1);
+    assert.equal(readRecentActivities(crlfPath, 5, Buffer.byteLength(secondCrlf) + 1).length, 1);
+    assert.equal(readRecentActivities(crlfPath, 5, Buffer.byteLength(secondCrlf) + 2).length, 1);
+  } finally {
+    await rt.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('config disappearance blocks restarted queue drain, panel endpoints, and connectivity-test fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-st-disappear-'));
+  const transcriptPath = join(dir, 'conv-q.jsonl');
+  writeFileSync(transcriptPath, JSON.stringify({
+    step_index: 0,
+    source: 'USER_EXPLICIT',
+    type: 'USER_INPUT',
+    content: '<USER_REQUEST>\n测试配置消失后绝不回落默认 Gemini\n</USER_REQUEST>',
+  }) + '\n', 'utf8');
+  const queueDir = join(dir, 'queue');
+  mkdirSync(queueDir, { recursive: true });
+  // 模拟 Stop Hook 在本机 OpenAI config.json 存在时入队，随后 config.json 消失、Sidecar 重启消费队列
+  writeJsonAtomic(join(queueDir, 'conv-q.json'), {
+    conversationId: 'conv-q',
+    transcriptPath,
+    hadConfigFile: true,
+    queuedAt: Date.now(),
+  });
+
+  let modelCalls = 0;
+  const rt = createSidecarRuntime({
+    env: { AGY_SMART_TITLE_DATA_DIR: dir, GEMINI_API_KEY: 'AIzaAmbientKey1234' },
+    uiToken: 'ui-tok',
+    wakeToken: 'wake-tok',
+    apiClient: {
+      isConfigured: () => true,
+      listConversations: async () => ({ conversations: [] }),
+      getConversation: async (id) => ({ id, metadata: {}, annotations: {}, state: {} }),
+      updateTitle: async () => {},
+    },
+    generateTitleImpl: async () => {
+      modelCalls += 1;
+      return { decision: 'rewrite', title: '不应生成的标题', model: 'gemini' };
+    },
+  });
+  const started = await rt.start(0);
+  const base = `http://127.0.0.1:${started.port}`;
+  const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'ui-tok' };
+  try {
+    await rt.drainQueue();
+    assert.equal(modelCalls, 0);
+    // 状态、连通测试、暂停/恢复开关全部感知配置消失，且不会重新创建缺省 config.json
+    const status = await (await fetch(`${base}/api/status`, { headers })).json();
+    assert.equal(status.config.enabled, false);
+    assert.match(status.configError, /已消失/);
+    assert.equal((await fetch(`${base}/api/test`, { method: 'POST', headers, body: '{}' })).status, 400);
+    assert.equal((await fetch(`${base}/api/toggle`, { method: 'POST', headers, body: JSON.stringify({ enabled: true }) })).status, 400);
+    assert.equal(existsSync(join(dir, 'config.json')), false);
+
+    // 连通测试中主模型失败期间配置被写坏：备用模型不得再发出请求
+    writeJsonAtomic(join(dir, 'config.json'), {
+      enabled: true,
+      provider: 'openai-compatible',
+      openai: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'primary', fallbackModel: 'backup' },
+    });
+    let testCalls = 0;
+    const rtTest = createSidecarRuntime({
+      env: { AGY_SMART_TITLE_DATA_DIR: dir },
+      uiToken: 'ui-tok-2',
+      wakeToken: 'wake-tok-2',
+      generateTitleImpl: async (_cfg, _in, { onBeforeRequest }) => {
+        onBeforeRequest();
+        testCalls += 1;
+        writeFileSync(join(dir, 'config.json'), '{ broken', 'utf8');
+        onBeforeRequest();
+        testCalls += 1;
+        return { decision: 'rewrite', title: '不应调用备用', model: 'backup' };
+      },
+    });
+    const started2 = await rtTest.start(0);
+    try {
+      const rTest = await fetch(`http://127.0.0.1:${started2.port}/api/test`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'ui-tok-2' },
+        body: '{}',
+      });
+      assert.equal(rTest.status, 400);
+      assert.equal(testCalls, 1);
+    } finally {
+      await rtTest.stop();
+    }
   } finally {
     await rt.stop();
     rmSync(dir, { recursive: true, force: true });
