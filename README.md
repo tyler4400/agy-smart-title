@@ -84,7 +84,9 @@ npm run uninstall:local
 | `gemini.*` / `openai.*` | `baseUrl`、`model`、`fallbackModel`、`thinkingMode`，以及 Key 来源 |
 | `minIntervalSec`、`maxCallsPerHour`、`maxCallsPerDay`、`maxAutoUpdatesPerSession` | 冷却与预算护栏 |
 
-**API Key 来源优先级**：`apiKey`（明文写在 `config.json`）> `apiKeyFile`（读取文件首个非空行，适合把密钥放在独立文件里）> `apiKeyEnv`（环境变量名）。面板与接口只返回脱敏值。
+**API Key 来源优先级**：`apiKey`（明文写在 `config.json`）> `apiKeyFile`（读取文件首个非空行，适合把密钥放在独立文件里）> `apiKeyEnv`（环境变量名）。显式配置了 `apiKeyFile` 但读取失败时不会回落环境变量；`gemini.baseUrl` 改成非 Google 官方地址时，默认的 `GEMINI_API_KEY` 不再自动生效，需显式填写 `apiKeyEnv`。面板与接口只返回脱敏值。
+
+**配置校验**：`config.json` 不是合法 JSON、`provider` 不受支持（含旧版 `main-model`）或 `enabled` 不是布尔值时，插件自动暂停并在面板提示，包括手动重命名在内的一切模型调用都会被拒绝。
 
 **OpenAI 兼容预设参考**（填入 `openai` 段）：
 

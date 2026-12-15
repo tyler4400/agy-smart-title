@@ -17,7 +17,7 @@ function writeTranscript(filePath, turns) {
   writeFileSync(filePath, lines.join('\n') + '\n', 'utf8');
 }
 
-function createHarness({ initialTitle = '', parentConversationId = '', configPatch = {}, getPromptRules } = {}) {
+function createHarness({ initialTitle = '', parentConversationId = '', configPatch = {}, getPromptRules, getConfigError } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-st-eng-'));
   let nowMs = 1_700_000_000_000;
   const titles = new Map([['conv-1', initialTitle]]);
@@ -59,6 +59,7 @@ function createHarness({ initialTitle = '', parentConversationId = '', configPat
     env: { AGY_SMART_TITLE_DATA_DIR: dir },
     nowFn: () => nowMs,
     ...(getPromptRules ? { getPromptRules } : {}),
+    ...(getConfigError ? { getConfigError } : {}),
     generateTitleImpl: async (_cfg, input) => {
       modelCalls += 1;
       seenInputs.push(input);
@@ -305,6 +306,59 @@ test('computeTitleSimilarity suppresses minor phrasing jitter while protecting p
   assert.equal(computeTitleSimilarity('Smart Title 插件改造', '实现｜Smart Title 插件改造'), 0);
   assert.equal(computeTitleSimilarity('实现｜Smart Title 插件改造', '实现|Smart Title 插件改造'), 1);
   assert.ok(computeTitleSimilarity('实现｜Smart Title 插件改造', '实现｜Smart Title 插件改造落地') >= 0.72);
+  // 符号型自定义前缀同样不能被归一化吞掉
+  assert.equal(computeTitleSimilarity('C++｜语法对照', 'C#｜语法对照'), 0);
+  assert.equal(computeTitleSimilarity('🔍｜验证', '🚀｜验证'), 0);
+});
+
+test('config errors block even forced renames, forced renames keep newly added locks, and short raw first prompts skip follow', async () => {
+  let configError = '';
+  const h = createHarness({ initialTitle: '方案｜旧标题', getConfigError: () => configError });
+  try {
+    writeTranscript(h.transcriptPath, [{ role: 'user', text: '开始实现新功能' }]);
+    configError = 'config.json 不是合法的 JSON 对象';
+    const blocked = await h.engine.processConversation({ conversationId: 'conv-1', transcriptPath: h.transcriptPath, force: true });
+    assert.equal(blocked.reason, 'config-invalid');
+    assert.equal(h.getModelCalls(), 0);
+
+    configError = '';
+    h.stateStore.upsertSession('conv-1', { userLocked: false });
+    h.setNextModelTitle('实现｜新功能开发');
+    const originalImpl = h.engine.generateTitleImpl;
+    h.engine.generateTitleImpl = async (...args) => {
+      // 模拟强制重命名执行期间用户点了锁定
+      h.stateStore.upsertSession('conv-1', { userLocked: true });
+      return originalImpl(...args);
+    };
+    const forced = await h.engine.processConversation({ conversationId: 'conv-1', transcriptPath: h.transcriptPath, force: true });
+    assert.equal(forced.action, 'updated');
+    assert.equal(h.stateStore.getSession('conv-1')?.userLocked, true);
+  } finally {
+    h.cleanup();
+  }
+
+  const short = createHarness({ initialTitle: '帮我排查登录失败' });
+  try {
+    writeTranscript(short.transcriptPath, [{ role: 'user', text: '帮我排查登录失败' }]);
+    short.setNextModelTitle('问题｜登录失败排查');
+    const r = await short.engine.processConversation({ conversationId: 'conv-1', transcriptPath: short.transcriptPath });
+    assert.equal(r.action, 'updated');
+    assert.equal(short.getSeenInputs()[0].keepMode, 'none');
+  } finally {
+    short.cleanup();
+  }
+
+  // 模型 <keep/> 但分隔符被规整而改写时，不能被相似度防抖吞掉
+  const norm = createHarness({ initialTitle: '实现 | Smart Title 插件改造' });
+  try {
+    writeTranscript(norm.transcriptPath, [{ role: 'user', text: '继续改造 Smart Title 插件' }]);
+    norm.engine.generateTitleImpl = async () => ({ decision: 'rewrite', title: '实现｜Smart Title 插件改造', normalizedFromKeep: true, model: 'mock-flash' });
+    const r = await norm.engine.processConversation({ conversationId: 'conv-1', transcriptPath: norm.transcriptPath });
+    assert.equal(r.action, 'updated');
+    assert.equal(norm.titles.get('conv-1'), '实现｜Smart Title 插件改造');
+  } finally {
+    norm.cleanup();
+  }
 });
 
 test('smart-follow passes currentTitle with keep mode, honors <keep/>, and applies prefix switches', async () => {

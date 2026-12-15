@@ -115,9 +115,10 @@ export function createSidecarRuntime({
   ensureDir(paths.dataDir);
   ensureDir(paths.queueDir);
 
+  // 显式传空串，避免 undefined 触发 ConversationApiClient 默认参数回落到 process.env（测试或嵌入式运行时会串到真实宿主）
   const client = apiClient || new ConversationApiClient({
-    address: env.ANTIGRAVITY_LS_ADDRESS,
-    csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
+    address: env.ANTIGRAVITY_LS_ADDRESS || '',
+    csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || '',
   });
   const stateStore = new StateStore(paths.statePath, paths.logPath, nowFn);
   const getConfig = () => loadConfigDetailed(paths.configPath).config;
@@ -127,6 +128,7 @@ export function createSidecarRuntime({
     stateStore,
     apiClient: client,
     getPromptRules,
+    getConfigError: () => loadConfigDetailed(paths.configPath).error,
     generateTitleImpl,
     env,
     nowFn,
@@ -215,10 +217,24 @@ export function createSidecarRuntime({
     } catch {}
 
     const prompt = getPromptRules(config);
+    // isConfigured 只说明宿主注入了地址与 CSRF 令牌，再用一次轻量 ListConversations 确认 LS 真实可达
+    const lsConfigured = client.isConfigured();
+    let lsConnected = false;
+    let lsError = lsConfigured ? '' : '缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN';
+    if (lsConfigured) {
+      try {
+        await client.listConversations({ pageSize: 1, includeArchived: false });
+        lsConnected = true;
+      } catch (err) {
+        lsError = err.message;
+      }
+    }
     return {
       ok: true,
       version: PKG_VERSION,
-      lsConnected: client.isConfigured(),
+      lsConfigured,
+      lsConnected,
+      lsError,
       inFlight: engine.inFlightCount > 0,
       configPath: paths.configPath,
       configExists,
@@ -278,9 +294,13 @@ export function createSidecarRuntime({
 
   async function runLock(cid, locked) {
     if (!isSafeConversationId(cid)) return { status: 400, body: { ok: false, error: '缺少或非法的 conversationId' } };
+    if (typeof locked !== 'boolean') return { status: 400, body: { ok: false, error: '缺少布尔字段 locked' } };
     const patch = { userLocked: locked };
-    // 解锁时同步刷新当前真实标题作为手改比对基线；若读取宿主失败则报错并保留原锁，避免旧基线导致下一轮立刻重锁
-    if (!locked && client.isConfigured()) {
+    // 解锁时必须同步刷新当前真实标题作为手改比对基线；读取宿主失败或未连接时报错并保留原锁，避免旧基线导致下一轮立刻重锁
+    if (!locked) {
+      if (!client.isConfigured()) {
+        return { status: 503, body: { ok: false, error: 'Sidecar 未连接宿主服务，无法读取当前标题，已保留锁定状态' } };
+      }
       try {
         const fresh = await client.getConversation(cid);
         patch.lastAutoTitle = String(fresh?.annotations?.title || '').trim();
@@ -360,7 +380,7 @@ export function createSidecarRuntime({
         }
         if (parsed.pathname === '/internal/cli/lock') {
           const body = await readBodyJson(req);
-          const out = await runLock(String(body?.conversationId || '').trim(), Boolean(body?.locked));
+          const out = await runLock(String(body?.conversationId || '').trim(), body?.locked);
           return sendJson(res, out.status, out.body);
         }
         return sendJson(res, 404, { ok: false, error: '未知接口' });
@@ -456,7 +476,7 @@ export function createSidecarRuntime({
 
         if (method === 'POST' && parsed.pathname === '/api/lock') {
           const body = await readBodyJson(req);
-          const out = await runLock(String(body?.conversationId || '').trim(), Boolean(body?.locked));
+          const out = await runLock(String(body?.conversationId || '').trim(), body?.locked);
           return sendJson(res, out.status, out.body);
         }
 

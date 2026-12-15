@@ -186,6 +186,12 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
     assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, false);
     assert.equal(rt.stateStore.getSession('conv-a')?.lastAutoTitle, '手动调整后的标题');
     assert.equal((await post('/api/lock', { conversationId: '../etc', locked: true })).status, 400);
+    // locked 必须是布尔值：缺失或字符串不得被当成解锁/锁定
+    rt.stateStore.upsertSession('conv-a', { userLocked: true });
+    assert.equal((await post('/api/lock', { conversationId: 'conv-a' })).status, 400);
+    assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: 'false' })).status, 400);
+    assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, true);
+    await post('/api/lock', { conversationId: 'conv-a', locked: false });
 
     // 9. 命令行运维端点必须携带 wakeToken；callSidecarCli 可完成 lock / rename / test
     assert.equal((await post('/internal/cli/test', {}, { 'x-wake-token': 'wrong' })).status, 403);
@@ -200,6 +206,7 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
     const cliTest = await callSidecarCli(runtime, '/internal/cli/test');
     assert.equal(cliTest.data.ok, true);
     const cliStatus = await callSidecarCli(runtime, '/internal/cli/status');
+    assert.equal(cliStatus.data.lsConfigured, true);
     assert.equal(cliStatus.data.lsConnected, true);
     assert.ok(!JSON.stringify(cliStatus.data).includes('sk-super-secret-9876'));
 
@@ -233,6 +240,25 @@ test('Sidecar disables UI/API when UI_TOKEN is missing and link-uninstall preser
     assert.equal(rPage.status, 403);
     const rApi = await fetch(`${base}/api/status`);
     assert.equal(rApi.status, 403);
+
+    // 未连接宿主时：状态如实报告 LS 未连接，解锁必须失败并保留原锁
+    const wakeHeaders = { 'Content-Type': 'application/json', 'x-wake-token': 'wake-only' };
+    const offlineStatus = await (await fetch(`${base}/internal/cli/status`, { method: 'POST', headers: wakeHeaders })).json();
+    assert.equal(offlineStatus.lsConfigured, false);
+    assert.equal(offlineStatus.lsConnected, false);
+    rt.stateStore.upsertSession('conv-x', { userLocked: true });
+    const rOfflineUnlock = await fetch(`${base}/internal/cli/lock`, { method: 'POST', headers: wakeHeaders, body: JSON.stringify({ conversationId: 'conv-x', locked: false }) });
+    assert.equal(rOfflineUnlock.status, 503);
+    assert.equal(rt.stateStore.getSession('conv-x')?.userLocked, true);
+
+    // CLI rename 未真正写回（此处引擎未就绪）时必须返回非零退出码
+    const cliExit = await new Promise((res) => {
+      execFile(process.execPath, [resolve('lib/install-cli.mjs'), 'rename', 'conv-x'], {
+        env: { ...process.env, AGY_SMART_TITLE_DATA_DIR: dir, GEMINI_API_KEY: '' },
+      }, (err, stdout) => res({ code: err ? err.code : 0, stdout }));
+    });
+    assert.equal(cliExit.code, 1);
+    assert.match(cliExit.stdout, /provider-not-ready|ls-not-connected/);
 
     // 验证 --link 卸载仅移除符号链接本身，绝不删除源仓库 plugin.json
     const srcRepo = join(dir, 'fake-repo');

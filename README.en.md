@@ -59,7 +59,7 @@ Open the **Smart Title** status panel from the Auxiliary Pane, or use [Smart Tit
 
 Everything lives in `config.json` inside the plugin data directory (`~/.gemini/antigravity/plugin_data/agy-smart-title/` by default; overridable via `AGY_SMART_TITLE_DATA_DIR` or the host `PLUGIN_DATA`). The panel is read-only apart from a pause/resume switch. See [`config.example.json`](./config.example.json); changes apply on the next turn.
 
-API key precedence: `apiKey` (plain text in `config.json`) > `apiKeyFile` (first non-empty line of a file) > `apiKeyEnv` (environment variable name).
+API key precedence: `apiKey` (plain text in `config.json`) > `apiKeyFile` (first non-empty line of a file) > `apiKeyEnv` (environment variable name). An explicitly configured but unreadable `apiKeyFile` never falls back to the environment, and the default `GEMINI_API_KEY` only applies to the official Google endpoint. A malformed `config.json`, an unsupported `provider` (including the legacy `main-model`), or a non-boolean `enabled` pauses the plugin and blocks all model calls.
 
 OpenAI-compatible presets: xAI Grok (`https://api.x.ai/v1`, `grok-4.20-non-reasoning`, `XAI_API_KEY`), OpenAI, DeepSeek, OpenRouter, and local Ollama.
 

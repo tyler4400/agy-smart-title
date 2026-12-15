@@ -89,6 +89,8 @@
     const $ = (id) => document.getElementById(id);
     let status = null;
     let conversations = [];
+    // 操作进行中时禁用全部操作按钮，轮询刷新不得重新启用，避免重复提交强制重命名
+    let busy = false;
 
     async function api(path, body) {
       const res = await fetch(path, {
@@ -129,11 +131,12 @@
       const sec = cfg.provider === 'gemini-api' ? cfg.gemini : cfg.openai;
       $('ver').textContent = `v${s.version}`;
       setChip('chipLs', s.lsConnected ? 'LS 已连接' : 'LS 未连接', s.lsConnected ? 'ok' : 'err');
+      $('chipLs').title = s.lsError || '';
       if (!cfg.enabled) setChip('chipState', '已暂停', 'warn');
       else if (!s.readiness.ready) setChip('chipState', '未就绪', 'err');
       else setChip('chipState', s.inFlight ? '生成中' : '运行中', 'ok');
       $('btnToggle').textContent = cfg.enabled ? '暂停' : '恢复';
-      $('btnToggle').disabled = Boolean(s.configError);
+      renderButtons();
 
       const alerts = $('alerts');
       alerts.replaceChildren();
@@ -174,18 +177,19 @@
         li.append(el('div', [time, a.model, a.conversationId ? a.conversationId.slice(0, 8) : ''].filter(Boolean).join(' · '), 'meta'));
         logs.append(li);
       }
-      renderLockButton();
     }
 
     function selectedConversation() {
       return conversations.find((c) => c.id === $('convSelect').value) || null;
     }
 
-    function renderLockButton() {
+    function renderButtons() {
       const conv = selectedConversation();
       $('btnLock').textContent = conv?.userLocked ? '解锁' : '锁定';
-      $('btnLock').disabled = !conv;
-      $('btnRename').disabled = !conv;
+      $('btnLock').disabled = busy || !conv;
+      $('btnRename').disabled = busy || !conv;
+      $('btnTest').disabled = busy;
+      $('btnToggle').disabled = busy || !status || Boolean(status.configError);
     }
 
     async function loadConversations() {
@@ -206,7 +210,7 @@
       } catch (err) {
         showResult(`读取会话失败：${err.message}`, 'err');
       }
-      renderLockButton();
+      renderButtons();
     }
 
     async function refresh() {
@@ -218,50 +222,54 @@
       }
     }
 
-    async function runAction(button, pendingText, fn) {
-      button.disabled = true;
+    async function runAction(pendingText, fn) {
+      busy = true;
+      renderButtons();
       showResult(pendingText);
       try {
         await fn();
       } catch (err) {
         showResult(err.message, 'err');
       } finally {
-        button.disabled = false;
-        await refresh();
+        busy = false;
+        await Promise.all([refresh(), loadConversations()]);
       }
     }
 
-    $('btnToggle').addEventListener('click', (e) => runAction(e.target, '正在切换…', async () => {
+    $('btnToggle').addEventListener('click', () => runAction('正在切换…', async () => {
       const next = !status?.config?.enabled;
       await api('/api/toggle', { enabled: next });
       showResult(next ? '已恢复自动命名' : '已暂停自动命名', 'ok');
     }));
 
-    $('btnTest').addEventListener('click', (e) => runAction(e.target, '正在请求模型…', async () => {
+    $('btnTest').addEventListener('click', () => runAction('正在请求模型…', async () => {
       const r = await api('/api/test', {});
       showResult(`✓ ${r.title}（${r.model}${r.usedFallback ? '，已回退备用模型' : ''}，${r.durationMs} ms，规范：${PROMPT_SOURCE[r.promptSource]}）`, 'ok');
     }));
 
-    $('btnRename').addEventListener('click', (e) => runAction(e.target, '正在重命名…', async () => {
+    $('btnRename').addEventListener('click', () => runAction('正在重命名…', async () => {
       const conv = selectedConversation();
       const r = await api('/api/rename', { conversationId: conv.id });
       const res = r.result || {};
       showResult(res.action === 'updated' ? `✓ ${res.previousTitle || '（空）'} → ${res.title}` : `已跳过：${res.reason}${res.detail ? `（${res.detail}）` : ''}`, res.action === 'updated' ? 'ok' : '');
-      await loadConversations();
     }));
 
-    $('btnLock').addEventListener('click', (e) => runAction(e.target, '正在更新锁定状态…', async () => {
+    $('btnLock').addEventListener('click', () => runAction('正在更新锁定状态…', async () => {
       const conv = selectedConversation();
       const r = await api('/api/lock', { conversationId: conv.id, locked: !conv.userLocked });
       showResult(r.userLocked ? '已锁定：该会话不再自动改名' : '已解锁：以当前标题为新基线继续自动命名', 'ok');
-      await loadConversations();
     }));
 
-    $('convSelect').addEventListener('change', renderLockButton);
+    $('convSelect').addEventListener('change', renderButtons);
 
+    // 定时同步状态与会话列表（含 CLI 或自动锁定带来的外部变更），操作进行中暂停轮询
     refresh();
     loadConversations();
-    setInterval(refresh, 10000);
+    setInterval(() => {
+      if (busy) return;
+      refresh();
+      loadConversations();
+    }, 10000);
   </script>
 </body>
 </html>

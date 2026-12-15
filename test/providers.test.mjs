@@ -174,23 +174,31 @@ test('config loads xAI preset, apiKeyFile, prompt rules, invalid files and enabl
     assert.equal(PROVIDER_PRESETS.xai.model, 'grok-4.20-non-reasoning');
     assert.equal(PROVIDER_PRESETS.xai.apiKeyEnv, 'XAI_API_KEY');
 
-    // apiKeyFile：相对路径按数据目录解析，取首个非空行，优先于环境变量；读取失败时回落环境变量并保留错误
+    // apiKeyFile：相对路径按数据目录解析，取首个非空行，优先于环境变量；显式配置的 Key 文件读取失败时不回落环境变量
     writeFileSync(join(dir, 'gemini.key'), '\n  AIzaFileKey1234  \n', 'utf8');
     const fileCfg = sanitizeConfig({ gemini: { apiKeyFile: 'gemini.key' } });
     assert.deepEqual(resolveApiKeyDetailed(fileCfg.gemini, { ...env, GEMINI_API_KEY: 'AIzaEnvKey' }), { key: 'AIzaFileKey1234', source: 'file', error: '' });
     const missingCfg = sanitizeConfig({ gemini: { apiKeyFile: 'missing.key' } });
-    const fromEnv = resolveApiKeyDetailed(missingCfg.gemini, { ...env, GEMINI_API_KEY: 'AIzaEnvKey' });
-    assert.equal(fromEnv.key, 'AIzaEnvKey');
-    assert.equal(fromEnv.source, 'env');
-    const notReady = checkProviderReadiness(missingCfg, env);
+    const noFallback = resolveApiKeyDetailed(missingCfg.gemini, { ...env, GEMINI_API_KEY: 'AIzaEnvKey' });
+    assert.equal(noFallback.key, '');
+    assert.match(noFallback.error, /ENOENT/);
+    const notReady = checkProviderReadiness(missingCfg, { ...env, GEMINI_API_KEY: 'AIzaEnvKey' });
     assert.equal(notReady.ready, false);
     assert.match(notReady.reason, /apiKeyFile/);
     assert.match(notReady.reason, /ENOENT/);
-    const pub = toPublicConfig(fileCfg, env);
+    // 自定义 Gemini 网关不继承默认 GEMINI_API_KEY，必须显式配置 apiKeyEnv
+    const gateway = sanitizeConfig({ gemini: { baseUrl: 'https://gateway.example.com/v1beta' } });
+    assert.equal(gateway.gemini.apiKeyEnv, '');
+    assert.equal(resolveApiKeyDetailed(gateway.gemini, { GEMINI_API_KEY: 'AIzaEnvKey' }).key, '');
+    assert.equal(sanitizeConfig({ gemini: { baseUrl: 'https://gateway.example.com/v1beta', apiKeyEnv: 'GW_KEY' } }).gemini.apiKeyEnv, 'GW_KEY');
+    assert.equal(sanitizeConfig({}).gemini.apiKeyEnv, 'GEMINI_API_KEY');
+    const pub = toPublicConfig(sanitizeConfig({ proxyMode: 'custom', proxyUrl: 'http://user:pa55word@127.0.0.1:7890', gemini: { apiKeyFile: 'gemini.key' } }), env);
     assert.equal(pub.gemini.apiKey, undefined);
     assert.equal(pub.gemini.apiKeySource, 'file');
     assert.equal(pub.gemini.apiKeyMasked, 'AIz***1234');
+    assert.equal(pub.proxyUrl, 'http://127.0.0.1:7890');
     assert.ok(!JSON.stringify(pub).includes('AIzaFileKey1234'));
+    assert.ok(!JSON.stringify(pub).includes('pa55word'));
 
     // 命名规范：promptFile > customPrompt > 默认；文件缺失时回退并返回错误；超过上限拒绝读取
     assert.equal(resolvePromptRules(createDefaultConfig(), env).source, 'default');
@@ -215,6 +223,18 @@ test('config loads xAI preset, apiKeyFile, prompt rules, invalid files and enabl
     assert.match(broken.error, /不是合法/);
     assert.throws(() => setEnabledFlag(configPath, true), /不是合法/);
     assert.equal(readFileSync(configPath, 'utf8'), '{ "provider": "gemini-api", ');
+
+    // 旧版 main-model、未知 provider、非布尔 enabled：不静默改写成会外发的默认引擎，而是暂停并报错
+    for (const [raw, pattern] of [
+      [{ provider: 'main-model' }, /main-model/],
+      [{ provider: 'gemnii-api' }, /不支持的 provider/],
+      [{ enabled: 'false' }, /enabled/],
+    ]) {
+      writeFileSync(configPath, JSON.stringify(raw), 'utf8');
+      const detailed = loadConfigDetailed(configPath);
+      assert.equal(detailed.config.enabled, false);
+      assert.match(detailed.error, pattern);
+    }
 
     // 开关只改 enabled，保留用户手写的其他字段（含未知字段）
     writeFileSync(configPath, JSON.stringify({ promptFile: 'rules.md', note: 'keep me', gemini: { apiKeyFile: 'gemini.key' } }), 'utf8');
@@ -263,6 +283,35 @@ test('generateTitle falls back when the primary model returns a banned prefix an
     const kept = await generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', currentTitle: '问题｜端口冲突排查', keepMode: 'follow' });
     assert.equal(kept.decision, 'keep');
     await assert.rejects(() => generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', keepMode: 'follow' }), /invalid-title-format/);
+    // <keep/> 同样要过格式规则：当前标题命中禁用前缀视为无效；仅分隔符不规范时改写为规整后的标题
+    await assert.rejects(() => generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', currentTitle: '杂项｜登录失败', keepMode: 'review' }), /banned-prefix: 杂项/);
+    const normalized = await generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', currentTitle: '问题 | 端口冲突排查', keepMode: 'follow' });
+    assert.equal(normalized.decision, 'rewrite');
+    assert.equal(normalized.title, '问题｜端口冲突排查');
+    assert.equal(normalized.normalizedFromKeep, true);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+});
+
+test('upstream error bodies are redacted before reaching logs or API responses', async () => {
+  const srv = createServer((req, res) => {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: `invalid key ${req.headers.authorization} / ${req.headers['x-vendor-token']}` }));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const { port } = srv.address();
+    const cfg = sanitizeConfig({
+      provider: 'openai-compatible',
+      openai: { baseUrl: `http://127.0.0.1:${port}/v1`, model: 'm', apiKey: 'sk-echoed-secret-777', extraHeaders: { 'X-Vendor-Token': 'vendor-secret-888' } },
+    });
+    await assert.rejects(() => generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN' }), (err) => {
+      assert.match(err.message, /HTTP 401/);
+      assert.ok(!err.message.includes('sk-echoed-secret-777'));
+      assert.ok(!err.message.includes('vendor-secret-888'));
+      return true;
+    });
   } finally {
     await new Promise((r) => srv.close(r));
   }

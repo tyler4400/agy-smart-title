@@ -21,6 +21,10 @@ Fork maintained by [tyler4400](https://github.com/tyler4400/agy-smart-title).
 ### Fixed
 - `computeTitleSimilarity` no longer swallows prefix switches (`方案｜…` → `实现｜…`) or newly added prefixes under the 0.72 threshold.
 - A malformed `config.json` now pauses the plugin and is surfaced in the panel instead of silently falling back to defaults.
+- Legacy `provider: "main-model"`, unknown providers, and non-boolean `enabled` pause the plugin instead of silently switching to an external engine; configuration errors also block forced renames at execution time.
+- `apiKeyFile` failures no longer fall back to environment variables, custom Gemini gateways no longer inherit the default `GEMINI_API_KEY`, upstream error bodies are redacted, and the status view uses a field whitelist (proxy credentials stripped).
+- Forced renames keep locks added while they run, `<keep/>` respects `bannedPrefixes` / `separatorNormalize`, short raw first prompts are treated as placeholder titles, and symbol prefixes (`C++` vs `C#`) count as prefix switches.
+- Unlock requires a live host read and a boolean `locked`; CLI `status` validates the Sidecar response and probes LS reachability; CLI `rename` exits non-zero unless a title was written; activity logs are tail-read and sanitized for terminals; the panel no longer re-enables buttons mid-operation and refreshes conversation lock state.
 
 ## [0.3.3] - 2026-12-05
 
