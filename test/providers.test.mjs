@@ -257,25 +257,38 @@ test('config loads xAI preset, apiKeyFile, prompt rules, invalid files and enabl
     assert.throws(() => setEnabledFlag(configPath, true), /不是合法/);
     assert.equal(readFileSync(configPath, 'utf8'), '{ "provider": "gemini-api", ');
 
-    // 旧版 main-model、未知 provider、非布尔 enabled 及关键路由/凭据字段非法类型：暂停并报错，不回落默认地址或默认环境变量
-    for (const [raw, pattern] of [
-      [{ provider: 'main-model' }, /main-model/],
-      [{ provider: 'gemnii-api' }, /不支持的 provider/],
-      [{ provider: { apiKey: 'sk-never-leak-obj' } }, /object/],
-      [{ enabled: 'false' }, /enabled/],
-      [{ proxyMode: 'socks5' }, /proxyMode/],
-      [{ proxyUrl: ['http://127.0.0.1:7890'] }, /proxyUrl/],
-      [{ provider: 'gemini-api', gemini: { baseUrl: ['https://private-gateway.example/v1beta'], apiKeyFile: 'private.key' } }, /gemini\.baseUrl/],
-      [{ provider: 'gemini-api', gemini: { apiKeyFile: ['private.key'] } }, /gemini\.apiKeyFile/],
-      [{ provider: 'openai-compatible', openai: { extraHeaders: ['bad'] } }, /openai\.extraHeaders/],
-      [{ provider: 'openai-compatible', openai: 'bad-section' }, /openai 必须是 JSON 对象/],
+    // 旧版 main-model、未知 provider、非布尔 enabled/includeAssistantReply、非法摘录/预算及关键路由/凭据字段类型：
+    // 暂停并仅报类型名，绝不回显误填进任意字段的密钥或带密码代理
+    assert.equal(sanitizeConfig({ maxTranscriptChars: null }).maxTranscriptChars, 16000);
+    for (const [raw, pattern, forbidden] of [
+      [{ provider: 'main-model' }, /main-model/, ''],
+      [{ provider: 'gemnii-api' }, /不支持的 provider/, 'gemnii-api'],
+      [{ provider: { apiKey: 'sk-never-leak-obj' } }, /object/, 'sk-never-leak-obj'],
+      [{ enabled: 'false' }, /enabled/, ''],
+      [{ includeAssistantReply: 'false' }, /includeAssistantReply/, ''],
+      [{ maxTranscriptChars: null }, /maxTranscriptChars/, ''],
+      [{ maxTranscriptChars: -1 }, /maxTranscriptChars/, ''],
+      [{ maxCallsPerDay: 0 }, /maxCallsPerDay/, ''],
+      [{ updateMode: 'bad-mode' }, /updateMode/, 'bad-mode'],
+      [{ proxyMode: 'http://alice:p4ss99@proxy.invalid:8080' }, /proxyMode/, 'p4ss99'],
+      [{ proxyUrl: ['http://127.0.0.1:7890'] }, /proxyUrl/, ''],
+      [{ provider: 'gemini-api', gemini: { baseUrl: ['https://private-gateway.example/v1beta'], apiKeyFile: 'private.key' } }, /gemini\.baseUrl/, 'private-gateway'],
+      [{ provider: 'gemini-api', gemini: { apiKeyFile: ['private.key'] } }, /gemini\.apiKeyFile/, ''],
+      [{ provider: 'openai-compatible', openai: { apiKey: 9876543210 } }, /openai\.apiKey.*number/, '9876543210'],
+      [{ provider: 'openai-compatible', openai: { extraHeaders: ['bad'] } }, /openai\.extraHeaders/, ''],
+      [{ provider: 'openai-compatible', openai: 'bad-section' }, /openai 必须是 JSON 对象/, 'bad-section'],
     ]) {
       writeFileSync(configPath, JSON.stringify(raw), 'utf8');
       const detailed = loadConfigDetailed(configPath);
       assert.equal(detailed.config.enabled, false);
       assert.match(detailed.error, pattern);
-      assert.ok(!detailed.error.includes('sk-never-leak-obj'));
+      if (forbidden) assert.ok(!detailed.error.includes(forbidden));
     }
+    // 保留旧版 contextMode: "full" 无 maxTranscriptChars 的合法迁移
+    writeFileSync(configPath, JSON.stringify({ provider: 'gemini-api', contextMode: 'full' }), 'utf8');
+    const legacyFull = loadConfigDetailed(configPath);
+    assert.equal(legacyFull.error, '');
+    assert.equal(legacyFull.config.maxTranscriptChars, 0);
 
     // 旧版未创建 config.json（或未显式指定 provider）但存在 main-model 痕迹时，必须暂停并提示迁移
     const legacyDir = mkdtempSync(join(tmpdir(), 'agy-st-legacy-'));

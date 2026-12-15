@@ -10,7 +10,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { loadConfigDetailed } from '../lib/config.mjs';
-import { getDataPaths, readJsonSafe, safeFileId, writeJsonAtomic } from '../lib/paths.mjs';
+import { getDataPaths, queueItemImpliesConfigFile, readJsonSafe, safeFileId, writeJsonAtomic } from '../lib/paths.mjs';
 
 function pingSidecar(runtime) {
   if (!runtime || !Number.isInteger(runtime.port) || runtime.port <= 0 || !runtime.wakeToken) {
@@ -77,12 +77,12 @@ async function main() {
     }
     const queueFile = join(paths.queueDir, `${safeFileId(conversationId)}.json`);
     const prevItem = readJsonSafe(queueFile, null);
-    // config.json 当前缺失但队列中已有历史项记录过配置文件存在：说明配置已消失，直接跳过不入队且不覆盖原有标记
-    let queueSawConfigFile = Boolean(prevItem?.hadConfigFile);
+    // config.json 当前缺失但队列中已有历史项（含旧版无标记项）表明曾存在配置文件：说明配置已消失，直接跳过不入队且不覆盖原有标记
+    let queueSawConfigFile = queueItemImpliesConfigFile(prevItem);
     if (!exists && !queueSawConfigFile && existsSync(paths.queueDir)) {
       for (const name of readdirSync(paths.queueDir)) {
         if (!name.includes('.json')) continue;
-        if (readJsonSafe(join(paths.queueDir, name), null)?.hadConfigFile) {
+        if (queueItemImpliesConfigFile(readJsonSafe(join(paths.queueDir, name), null))) {
           queueSawConfigFile = true;
           break;
         }

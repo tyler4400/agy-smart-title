@@ -468,11 +468,14 @@ test('config errors block even forced renames, forced renames keep newly added l
     rmSync(raceDir, { recursive: true, force: true });
   }
 
-  // M8：请求在本地被拒绝（缺协议 baseUrl、非本机 HTTP、不支持的 socks5 代理）不得消耗模型预算
+  // M8 / M11：请求在本地被拒绝（缺协议、非本机 HTTP、socks5、坏代理凭据 %zz、内嵌 URL 凭据、非法请求头名）均不得消耗预算
   for (const badPatch of [
     { openai: { baseUrl: 'gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
     { openai: { baseUrl: 'http://gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
+    { openai: { baseUrl: 'https://alice:secret99@gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
+    { openai: { baseUrl: 'https://gateway.invalid/v1', model: 'm', apiKey: 'sk-test', extraHeaders: { 'X Bad': '1' } } },
     { proxyMode: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', openai: { baseUrl: 'https://gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
+    { proxyMode: 'custom', proxyUrl: 'http://user:bad%zz@127.0.0.1:7890', openai: { baseUrl: 'https://gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
   ]) {
     const dir = mkdtempSync(join(tmpdir(), 'agy-st-localrej-'));
     try {
@@ -500,13 +503,14 @@ test('config errors block even forced renames, forced renames keep newly added l
       });
       const r = await engine.processConversation({ conversationId: 'conv-1', transcriptPath });
       assert.equal(r.action, 'error');
+      assert.ok(!String(r.detail || '').includes('secret99'));
       assert.equal(stateStore.getBudgetSnapshot().callsToday, 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   }
 
-  // M7：自动任务执行期间用户完成 锁定 -> 手改 -> 解锁 后，旧自动任务不得把会话重新锁定
+  // M7 / M10：自动任务在首次读取宿主、模型执行及最终写回响应期间发生并发解锁时，均不得误锁或覆盖新基线
   const unlockRace = createHarness({ initialTitle: '原标题A' });
   try {
     writeTranscript(unlockRace.transcriptPath, [{ role: 'user', text: '测试解锁期间在途自动任务不误锁' }]);
@@ -524,6 +528,113 @@ test('config errors block even forced renames, forced renames keep newly added l
     assert.equal(unlockRace.stateStore.getSession('conv-1')?.userLocked, false);
   } finally {
     unlockRace.cleanup();
+  }
+
+  // M10 窗口 1：首次 getConversation 等待期间发生解锁（改变标题与基线），不得误判 user-edited-locked
+  const firstReadRace = createHarness({ initialTitle: '原标题A' });
+  try {
+    firstReadRace.stateStore.upsertSession('conv-1', { userLocked: false, lastAutoTitle: '旧自动标题' });
+    writeTranscript(firstReadRace.transcriptPath, [{ role: 'user', text: '测试首次读宿主期间解锁' }]);
+    const origGet = firstReadRace.engine.apiClient.getConversation;
+    firstReadRace.engine.apiClient.getConversation = async (cid) => {
+      firstReadRace.stateStore.upsertSession(cid, { userLocked: false, lastAutoTitle: '刚解锁的新基线' });
+      firstReadRace.titles.set(cid, '原标题A');
+      return origGet(cid);
+    };
+    const r = await firstReadRace.engine.processConversation({ conversationId: 'conv-1', transcriptPath: firstReadRace.transcriptPath });
+    assert.equal(r.action, 'skipped');
+    assert.equal(r.reason, 'session-state-changed');
+    assert.equal(firstReadRace.stateStore.getSession('conv-1')?.userLocked, false);
+  } finally {
+    firstReadRace.cleanup();
+  }
+
+  // M10 窗口 4：updateTitle 等待返回期间发生并发解锁写入新基线 B，写回完成后不得拿旧任务 C 覆盖 B
+  const writeRace = createHarness({ initialTitle: '' });
+  try {
+    writeTranscript(writeRace.transcriptPath, [{ role: 'user', text: '测试写回期间解锁不覆盖新基线' }]);
+    writeRace.setNextModelTitle('旧任务标题C');
+    const origUpdate = writeRace.engine.apiClient.updateTitle;
+    writeRace.engine.apiClient.updateTitle = async (cid, title) => {
+      await origUpdate(cid, title);
+      writeRace.titles.set(cid, '用户改名并解锁的新基线B');
+      writeRace.stateStore.upsertSession(cid, { userLocked: false, lastAutoTitle: '用户改名并解锁的新基线B' });
+    };
+    const r = await writeRace.engine.processConversation({ conversationId: 'conv-1', transcriptPath: writeRace.transcriptPath });
+    assert.equal(r.action, 'updated');
+    assert.equal(writeRace.stateStore.getSession('conv-1')?.lastAutoTitle, '用户改名并解锁的新基线B');
+    assert.equal(writeRace.stateStore.getSession('conv-1')?.userLocked, false);
+  } finally {
+    writeRace.cleanup();
+  }
+
+  // 实测边界 Bug：宿主首轮起出无前缀中文标题（如 AGY桌面端侧边栏对话批量重命名）时，
+  // 启用了 separatorNormalize 或自定义命名规范不得允许 <keep/> 偷懒放行
+  const noPrefix = createHarness({
+    initialTitle: 'AGY桌面端侧边栏对话批量重命名',
+    configPatch: { updateMode: 'smart-follow', separatorNormalize: true, bannedPrefixes: ['杂项'] },
+    getPromptRules: () => ({ source: 'file', path: '/tmp/prefix-zh.md', rules: '格式：前缀｜短标题', error: '' }),
+  });
+  try {
+    writeTranscript(noPrefix.transcriptPath, [{ role: 'user', text: '帮我写脚本批量重命名侧边栏对话' }]);
+    noPrefix.setNextModelTitle('实现｜AGY桌面端侧边栏批量重命名');
+    const r1 = await noPrefix.engine.processConversation({ conversationId: 'conv-1', transcriptPath: noPrefix.transcriptPath });
+    assert.equal(r1.action, 'updated');
+    assert.equal(noPrefix.getSeenInputs()[0].keepMode, 'none');
+    assert.equal(noPrefix.getSeenInputs()[0].currentTitle, '');
+    assert.equal(noPrefix.titles.get('conv-1'), '实现｜AGY桌面端侧边栏批量重命名');
+
+    // 补上合规前缀后，第 2 轮进入 follow 并支持 <keep/>
+    noPrefix.advanceSec(600);
+    writeTranscript(noPrefix.transcriptPath, [
+      { role: 'user', text: '帮我写脚本批量重命名侧边栏对话' },
+      { role: 'user', text: '顺便问下日志存在哪' },
+    ]);
+    noPrefix.setNextModelKeep();
+    const r2 = await noPrefix.engine.processConversation({ conversationId: 'conv-1', transcriptPath: noPrefix.transcriptPath });
+    assert.equal(r2.action, 'skipped');
+    assert.equal(r2.reason, 'follow-kept');
+    assert.equal(noPrefix.getSeenInputs()[1].keepMode, 'follow');
+  } finally {
+    noPrefix.cleanup();
+  }
+
+  // 即使未开启 separatorNormalize，自定义命名规范在首次起名前也不允许无分隔符宿主标题被 <keep/> 放行；命中禁用前缀同理
+  const customFirst = createHarness({
+    initialTitle: 'Fix login bug',
+    configPatch: { updateMode: 'smart-follow', separatorNormalize: false, bannedPrefixes: ['杂项'] },
+    getPromptRules: () => ({ source: 'inline', path: '', rules: 'Format: [Tag] Title', error: '' }),
+  });
+  try {
+    writeTranscript(customFirst.transcriptPath, [{ role: 'user', text: 'Fix login bug' }]);
+    customFirst.setNextModelTitle('[Bug] Fix login');
+    const r1 = await customFirst.engine.processConversation({ conversationId: 'conv-1', transcriptPath: customFirst.transcriptPath });
+    assert.equal(r1.action, 'updated');
+    assert.equal(customFirst.getSeenInputs()[0].keepMode, 'none');
+
+    // 首轮已被插件写过，第 2 轮即使不含 ｜ 也允许 follow <keep/>
+    customFirst.advanceSec(600);
+    writeTranscript(customFirst.transcriptPath, [{ role: 'user', text: 'Fix login bug' }, { role: 'user', text: 'Add a quick note' }]);
+    customFirst.setNextModelKeep();
+    const r2 = await customFirst.engine.processConversation({ conversationId: 'conv-1', transcriptPath: customFirst.transcriptPath });
+    assert.equal(r2.reason, 'follow-kept');
+    assert.equal(customFirst.getSeenInputs()[1].keepMode, 'follow');
+  } finally {
+    customFirst.cleanup();
+  }
+
+  const bannedCurrent = createHarness({
+    initialTitle: '杂项｜登录失败',
+    configPatch: { updateMode: 'smart-follow', bannedPrefixes: ['杂项'] },
+  });
+  try {
+    writeTranscript(bannedCurrent.transcriptPath, [{ role: 'user', text: '排查登录失败' }]);
+    bannedCurrent.setNextModelTitle('问题｜登录失败排查');
+    const r = await bannedCurrent.engine.processConversation({ conversationId: 'conv-1', transcriptPath: bannedCurrent.transcriptPath });
+    assert.equal(r.action, 'updated');
+    assert.equal(bannedCurrent.getSeenInputs()[0].keepMode, 'none');
+  } finally {
+    bannedCurrent.cleanup();
   }
 
   // M9：空标题解锁建立空基线 ('') 后，用户手动填写的标题必须受手改保护，不得被后续自动任务覆盖

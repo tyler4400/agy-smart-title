@@ -23,7 +23,7 @@ import {
   toPublicConfig,
 } from '../../lib/config.mjs';
 import { ConversationApiClient } from '../../lib/conversation-api.mjs';
-import { ensureDir, getDataPaths, isSafeConversationId, readJsonSafe, writeJsonAtomic } from '../../lib/paths.mjs';
+import { ensureDir, getDataPaths, isSafeConversationId, queueItemImpliesConfigFile, readJsonSafe, writeJsonAtomic } from '../../lib/paths.mjs';
 import { generateTitle, redactSecrets } from '../../lib/providers.mjs';
 import { isLoopbackHost, resolveProxyForUrl } from '../../lib/proxy-fetch.mjs';
 import { StateStore, readRecentActivities } from '../../lib/state.mjs';
@@ -162,14 +162,14 @@ export function createSidecarRuntime({
   let drainingQueue = false;
   let stopping = false;
 
-  // 扫描队列目录（含 .processing.* 孤儿文件），只要任一待处理项记录过 config.json 存在，立即激活配置消失保护
+  // 扫描队列目录（含 .processing.* 孤儿文件及旧版无标记队列项），只要任一有效待处理项表明曾有 config.json，立即激活配置消失保护
   function scanQueueForConfigHistory() {
     if (seenConfigFile) return;
     try {
       if (!existsSync(paths.queueDir)) return;
       for (const name of readdirSync(paths.queueDir)) {
         if (!name.includes('.json')) continue;
-        if (readJsonSafe(join(paths.queueDir, name), null)?.hadConfigFile) {
+        if (queueItemImpliesConfigFile(readJsonSafe(join(paths.queueDir, name), null))) {
           seenConfigFile = true;
           return;
         }
@@ -192,11 +192,12 @@ export function createSidecarRuntime({
         const orphan = join(paths.queueDir, name);
         try {
           const orphanItem = readJsonSafe(orphan, null);
-          if (orphanItem?.hadConfigFile) seenConfigFile = true;
+          const orphanHadConfig = queueItemImpliesConfigFile(orphanItem);
+          if (orphanHadConfig) seenConfigFile = true;
           if (existsSync(original)) {
-            if (orphanItem?.hadConfigFile) {
+            if (orphanHadConfig) {
               const origItem = readJsonSafe(original, null);
-              if (origItem && !origItem.hadConfigFile) {
+              if (origItem && !queueItemImpliesConfigFile(origItem)) {
                 writeJsonAtomic(original, { ...origItem, hadConfigFile: true });
               }
             }
@@ -230,12 +231,13 @@ export function createSidecarRuntime({
         }
         try {
           const item = readJsonSafe(claimed, null);
-          if (item?.hadConfigFile) seenConfigFile = true;
+          const itemHadConfig = queueItemImpliesConfigFile(item);
+          if (itemHadConfig) seenConfigFile = true;
           if (item?.conversationId) {
             await engine.processConversation({
               conversationId: item.conversationId,
               transcriptPath: item.transcriptPath || '',
-              hadConfigFile: Boolean(item.hadConfigFile),
+              hadConfigFile: itemHadConfig,
               force: false,
               trigger: 'stop-hook',
             });

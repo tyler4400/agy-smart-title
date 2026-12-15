@@ -44,7 +44,21 @@ test('stop-hook skips when paused and queues normal Stop events when enabled', a
     assert.deepEqual(readdirSync(join(dir, 'queue')), ['conv-hook-1.json']);
     assert.equal(JSON.parse(readFileSync(join(dir, 'queue', 'conv-hook-1.json'), 'utf8')).hadConfigFile, true);
 
+    // H6：旧版 v0.3.3 队列项不含 hadConfigFile 字段，在 config.json 缺失时同样保守视为存在配置历史（不覆盖、不入新队）
+    rmSync(join(dir, 'queue'), { recursive: true, force: true });
+    writeJsonAtomic(join(dir, 'queue', 'conv-legacy.json'), {
+      conversationId: 'conv-legacy',
+      transcriptPath: join(dir, 't.jsonl'),
+      lastUserInput: '旧版队列',
+      queuedAt: Date.now(),
+    });
+    await runStopHook(dir, JSON.stringify({ conversationId: 'conv-legacy', transcriptPath: join(dir, 't.jsonl'), terminationReason: 'NO_TOOL_CALL' }));
+    await runStopHook(dir, JSON.stringify({ conversationId: 'conv-a', transcriptPath: join(dir, 't.jsonl'), terminationReason: 'NO_TOOL_CALL' }));
+    assert.deepEqual(readdirSync(join(dir, 'queue')), ['conv-legacy.json']);
+    assert.equal('hadConfigFile' in JSON.parse(readFileSync(join(dir, 'queue', 'conv-legacy.json'), 'utf8')), false);
+
     // 异常结束（用户中断等）不入队
+    writeJsonAtomic(join(dir, 'config.json'), { enabled: true, provider: 'gemini-api' });
     rmSync(join(dir, 'queue'), { recursive: true, force: true });
     await runStopHook(dir, JSON.stringify({ conversationId: 'conv-hook-2', terminationReason: 'USER_CANCELLED' }));
     assert.equal(existsSync(join(dir, 'queue')), false);
@@ -388,18 +402,18 @@ test('config disappearance blocks restarted queue drain, panel endpoints, and co
   }) + '\n', 'utf8');
   const queueDir = join(dir, 'queue');
   mkdirSync(queueDir, { recursive: true });
-  // 模拟 Stop Hook 在本机 OpenAI config.json 存在时入队 conv-z，随后 config.json 消失，且另有一个排在前面的 conv-a 队列项
+  // 模拟旧版 v0.3.3 无 hadConfigFile 标记的队列项（含超时孤儿文件）与排在前面的新版 conv-a 混排，
+  // 在 config.json 缺失且环境存在 GEMINI_API_KEY 时，全部会话均不得外发默认 Gemini
   writeJsonAtomic(join(queueDir, 'conv-a.json'), {
     conversationId: 'conv-a',
     transcriptPath,
     hadConfigFile: false,
     queuedAt: Date.now(),
   });
-  writeJsonAtomic(join(queueDir, 'conv-z.json'), {
+  writeJsonAtomic(join(queueDir, 'conv-z.json.processing.99999.1000'), {
     conversationId: 'conv-z',
     transcriptPath,
-    hadConfigFile: true,
-    queuedAt: Date.now(),
+    queuedAt: 1000,
   });
 
   let modelCalls = 0;
