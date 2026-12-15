@@ -1,25 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Smart Title">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none" role="img" aria-label="Smart Title">
   <defs>
-    <linearGradient id="st-bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#172033"/>
-      <stop offset="100%" stop-color="#0f1522"/>
+    <linearGradient id="st-bg" x1="12" y1="10" x2="116" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="52%" stop-color="#E6EEFF"/>
+      <stop offset="100%" stop-color="#ECE7FF"/>
     </linearGradient>
-    <linearGradient id="st-accent" x1="14" y1="14" x2="52" y2="50" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60a5fa"/>
-      <stop offset="55%" stop-color="#3b82f6"/>
-      <stop offset="100%" stop-color="#22d3ee"/>
+    <linearGradient id="st-pill" x1="30" y1="59" x2="52" y2="69" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#2563EB"/>
     </linearGradient>
-    <linearGradient id="st-spark" x1="39" y1="13" x2="51" y2="25" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#93c5fd"/>
-      <stop offset="100%" stop-color="#22d3ee"/>
+    <linearGradient id="st-spark" x1="88" y1="28" x2="110" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8A5B"/>
+      <stop offset="100%" stop-color="#F95738"/>
     </linearGradient>
+    <filter id="st-card-shadow" x="10" y="34" width="108" height="68" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#1E3A8A" flood-opacity="0.12"/>
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#1E3A8A" flood-opacity="0.06"/>
+    </filter>
+    <filter id="st-spark-shadow" x="80" y="22" width="38" height="38" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#EA580C" flood-opacity="0.22"/>
+    </filter>
   </defs>
-  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#st-bg)" stroke="#29354d" stroke-width="1.5"/>
-  <!-- 对话卡片轮廓 -->
-  <path d="M15 21C15 17.686 17.686 15 21 15H34C35.105 15 36 15.895 36 17C36 18.105 35.105 19 34 19H21C19.895 19 19 19.895 19 21V40C19 41.105 19.895 42 21 42H26.5C27.1 42 27.67 42.268 28.05 42.732L32 47.56L35.95 42.732C36.33 42.268 36.9 42 37.5 42H43C44.105 42 45 41.105 45 40V31C45 29.895 45.895 29 47 29C48.105 29 49 29.895 49 31V40C49 43.314 46.314 46 43 46H38.45L33.55 51.99C32.75 52.968 31.25 52.968 30.45 51.99L25.55 46H21C17.686 46 15 43.314 15 40V21Z" fill="url(#st-accent)" fill-opacity="0.92"/>
-  <!-- 标题栏主线条与副线条 -->
-  <rect x="23" y="25.5" width="16" height="4" rx="2" fill="#f8fafc"/>
-  <rect x="23" y="33" width="11" height="3" rx="1.5" fill="#94a3b8" fill-opacity="0.85"/>
-  <!-- 右上角智能提炼星芒 -->
-  <path d="M45 11.5L46.95 17.05L52.5 19L46.95 20.95L45 26.5L43.05 20.95L37.5 19L43.05 17.05L45 11.5Z" fill="url(#st-spark)"/>
+  <!-- 晴空蓝紫轻渐变圆角底座 -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#st-bg)" stroke="#C7D8F8" stroke-opacity="0.7" stroke-width="1.5"/>
+  <!-- 悬浮纯白标题卡片 -->
+  <g filter="url(#st-card-shadow)">
+    <rect x="22" y="45" width="84" height="38" rx="13" fill="#FFFFFF"/>
+  </g>
+  <!-- 前缀胶囊与主标题条 -->
+  <rect x="32" y="59" width="20" height="10" rx="5" fill="url(#st-pill)"/>
+  <rect x="59" y="60.5" width="37" height="7" rx="3.5" fill="#1E293B"/>
+  <!-- 右上角珊瑚橘星芒 -->
+  <g filter="url(#st-spark-shadow)">
+    <path d="M99 28.5C99.5 36.2 101.8 38.5 109.5 39C101.8 39.5 99.5 41.8 99 49.5C98.5 41.8 96.2 39.5 88.5 39C96.2 38.5 98.5 36.2 99 28.5Z" fill="url(#st-spark)"/>
+  </g>
 </svg>

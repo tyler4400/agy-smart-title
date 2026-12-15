@@ -474,6 +474,8 @@ test('config errors block even forced renames, forced renames keep newly added l
     { openai: { baseUrl: 'http://gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
     { openai: { baseUrl: 'https://alice:secret99@gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
     { openai: { baseUrl: 'https://gateway.invalid/v1', model: 'm', apiKey: 'sk-test', extraHeaders: { 'X Bad': '1' } } },
+    { openai: { baseUrl: 'http://127.0.0.1:6000/v1', model: 'm', apiKey: 'sk-test' } },
+    { openai: { baseUrl: 'http://127.0.0.1:0/v1', model: 'm', apiKey: 'sk-test' } },
     { proxyMode: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', openai: { baseUrl: 'https://gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
     { proxyMode: 'custom', proxyUrl: 'http://user:bad%zz@127.0.0.1:7890', openai: { baseUrl: 'https://gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
   ]) {

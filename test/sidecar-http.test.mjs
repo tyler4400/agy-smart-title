@@ -72,6 +72,7 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
   const titles = new Map([['conv-a', ''], ['conv-b', '已有中文标题'], ['conv-sub', '子代理']]);
   let failNextGetConv = false;
   let customGetConv = null;
+  let customUpdateTitle = null;
   const seenInputs = [];
   const transcriptA = join(dir, 'conv-a.jsonl');
   writeFileSync(transcriptA, JSON.stringify({
@@ -123,6 +124,11 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
       };
     },
     async updateTitle(cid, title) {
+      if (customUpdateTitle) {
+        const fn = customUpdateTitle;
+        customUpdateTitle = null;
+        return fn(cid, title);
+      }
       titles.set(cid, title);
       return { id: cid, annotations: { title } };
     },
@@ -234,6 +240,26 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
     assert.equal(rt.stateStore.getSession('conv-b')?.lastAutoTitle, '实现｜Antigravity 插件架构梳理');
     releaseUnlockB({ id: 'conv-b', annotations: { title: '旧标题' } });
     assert.equal((await pendingUnlockB).status, 409);
+    assert.equal(rt.stateStore.getSession('conv-b')?.lastAutoTitle, '实现｜Antigravity 插件架构梳理');
+
+    // 并发竞态 C：updateTitle 尚在途、宿主还未落盘时收到解锁，解锁会等待在途写回完成再读最新标题，避免基线停留在旧值导致下一轮误锁
+    rt.stateStore.upsertSession('conv-b', { userLocked: true, lastAutoTitle: '写回前旧标题' });
+    titles.set('conv-b', '写回前旧标题');
+    let releaseUpdateTitle;
+    customUpdateTitle = (cid, title) => new Promise((r) => {
+      releaseUpdateTitle = () => {
+        titles.set(cid, title);
+        r({ id: cid, annotations: { title } });
+      };
+    });
+    const pendingRenameB = post('/api/rename', { conversationId: 'conv-b' });
+    await new Promise((r) => setTimeout(r, 15));
+    const pendingUnlockDuringWrite = post('/api/lock', { conversationId: 'conv-b', locked: false });
+    await new Promise((r) => setTimeout(r, 15));
+    releaseUpdateTitle();
+    assert.equal((await pendingRenameB).status, 200);
+    assert.equal((await pendingUnlockDuringWrite).status, 200);
+    assert.equal(rt.stateStore.getSession('conv-b')?.userLocked, false);
     assert.equal(rt.stateStore.getSession('conv-b')?.lastAutoTitle, '实现｜Antigravity 插件架构梳理');
 
     titles.set('conv-a', '手动调整后的标题');
