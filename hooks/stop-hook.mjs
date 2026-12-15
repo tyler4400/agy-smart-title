@@ -71,7 +71,7 @@ async function main() {
   try {
     const paths = getDataPaths();
     const config = loadConfig(paths.configPath);
-    if (!config.enabled || config.provider === 'main-model') {
+    if (!config.enabled) {
       process.stdout.write('{}\n');
       return;
     }
