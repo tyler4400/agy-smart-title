@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "Smart Title",
-  "description": "Automatically summarize and update Antigravity conversation titles via Main-Model MCP, Google Gemini API, or OpenAI-compatible APIs.",
+  "description": "Automatically summarize and update Antigravity conversation titles in the background via Google Gemini API or OpenAI-compatible APIs, with a minimal status panel.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

@@ -2,6 +2,26 @@
 
 All notable changes to **agy-smart-title** are documented in this file.
 
+## [0.4.0] - 2026-12-15
+
+Fork maintained by [tyler4400](https://github.com/tyler4400/agy-smart-title).
+
+### Removed
+- **Main-model MCP path**: dropped `mcp_config.json`, `mcp/server.mjs`, the `PreInvocation` hook, `/internal/set-title`, and the `main-model` provider. `gemini-api` is now the default engine; `install:local` removes these leftovers from existing installs.
+- **Panel-based configuration**: removed `/api/config`, `/api/models`, and `/api/backfill`; configuration is maintained in `config.json` and Markdown files.
+
+### Added
+- **Custom naming rules**: `promptFile` (external `.md`, `~/` or data-dir-relative, 32 KiB cap, falls back with a visible warning) and `customPrompt`. Rules are wrapped in `<naming_rules>` inside the plugin-managed XML protocol and injection guard.
+- **`<keep/>` drift protection in `smart-follow`**: existing non-placeholder titles are sent as untrusted `currentTitle`, letting the model keep a title that still matches the main thread.
+- **Optional format rules**: `separatorNormalize` and `bannedPrefixes` (banned results are treated as invalid format and fall back / skip).
+- **`apiKeyFile`** key source (`apiKey` > `apiKeyFile` > `apiKeyEnv`) and the **xAI Grok** preset.
+- **Minimal status panel** and CLI operations (`test`, `logs`, `rename`, `lock`, `unlock`) via wake-token protected `/internal/cli/*` endpoints.
+- `config.example.json` and the `prompts/prefix-zh.md` 13-prefix template.
+
+### Fixed
+- `computeTitleSimilarity` no longer swallows prefix switches (`方案｜…` → `实现｜…`) or newly added prefixes under the 0.72 threshold.
+- A malformed `config.json` now pauses the plugin and is surfaced in the panel instead of silently falling back to defaults.
+
 ## [0.3.3] - 2026-12-05
 
 ### Added
