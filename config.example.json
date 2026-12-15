@@ -1,0 +1,45 @@
+{
+  "enabled": true,
+  "provider": "gemini-api",
+  "updateMode": "smart-follow",
+  "language": "zh-CN",
+  "titleLength": "medium",
+  "includeAssistantReply": true,
+
+  "promptFile": "~/.gemini/config/plugins/agy-smart-title/prompts/prefix-zh.md",
+  "customPrompt": "",
+  "separatorNormalize": true,
+  "bannedPrefixes": ["Rule", "Test", "读票", "面试", "其它", "杂项", "综合"],
+
+  "minIntervalSec": 120,
+  "maxAutoUpdatesPerSession": 0,
+  "maxCallsPerHour": 30,
+  "maxCallsPerDay": 150,
+  "maxTranscriptChars": 16000,
+  "maxOutputTokens": 0,
+  "timeoutMs": 60000,
+
+  "proxyMode": "auto",
+  "proxyUrl": "",
+
+  "gemini": {
+    "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+    "model": "gemini-3.5-flash-lite",
+    "fallbackModel": "gemini-3.1-flash-lite",
+    "apiKey": "",
+    "apiKeyFile": "~/.config/agy-smart-title/gemini.key",
+    "apiKeyEnv": "GEMINI_API_KEY",
+    "thinkingMode": "off"
+  },
+
+  "openai": {
+    "baseUrl": "https://api.x.ai/v1",
+    "model": "grok-4.20-non-reasoning",
+    "fallbackModel": "",
+    "apiKey": "",
+    "apiKeyFile": "",
+    "apiKeyEnv": "XAI_API_KEY",
+    "thinkingMode": "default",
+    "extraHeaders": {}
+  }
+}

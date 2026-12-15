@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { uninstallPlugin } from '../lib/install-cli.mjs';
-import { loadConfig } from '../lib/config.mjs';
+import { callSidecarCli, syncPluginFiles, uninstallPlugin } from '../lib/install-cli.mjs';
 import { writeJsonAtomic } from '../lib/paths.mjs';
 import { createSidecarRuntime } from '../sidecars/smart_title/main.mjs';
 
-test('stop-hook stays silent in default main-model mode and queues normal Stop events in external API mode', async () => {
+function runStopHook(dir, payload) {
+  return new Promise((res, rej) => {
+    const child = execFile(process.execPath, [resolve('hooks/stop-hook.mjs')], {
+      env: { ...process.env, AGY_SMART_TITLE_DATA_DIR: dir },
+    }, (err, stdout) => (err ? rej(err) : res(stdout)));
+    child.stdin.end(payload);
+  });
+}
+
+test('stop-hook skips when paused and queues normal Stop events when enabled', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-st-hook-'));
-  const hookScript = resolve('hooks/stop-hook.mjs');
   const payload = JSON.stringify({
     conversationId: 'conv-hook-1',
     transcriptPath: join(dir, 't.jsonl'),
@@ -19,36 +26,28 @@ test('stop-hook stays silent in default main-model mode and queues normal Stop e
   });
 
   try {
-    // 1. 默认 main-model 模式下（尚未保存 config.json）应直接跳过不落盘队列
-    const rDefault = await new Promise((res, rej) => {
-      const child = execFile(process.execPath, [hookScript], {
-        env: { ...process.env, AGY_SMART_TITLE_DATA_DIR: dir },
-      }, (err, stdout) => (err ? rej(err) : res(stdout)));
-      child.stdin.end(payload);
-    });
-    assert.equal(rDefault.trim(), '{}');
+    writeJsonAtomic(join(dir, 'config.json'), { enabled: false });
+    assert.equal((await runStopHook(dir, payload)).trim(), '{}');
     assert.equal(existsSync(join(dir, 'queue')), false);
 
-    // 2. 切到外部 API 模式后正常触发应落盘队列文件并输出 {}
     writeJsonAtomic(join(dir, 'config.json'), { enabled: true, provider: 'gemini-api' });
-    const r2 = await new Promise((res, rej) => {
-      const child = execFile(process.execPath, [hookScript], {
-        env: { ...process.env, AGY_SMART_TITLE_DATA_DIR: dir },
-      }, (err, stdout) => (err ? rej(err) : res(stdout)));
-      child.stdin.end(payload);
-    });
-    assert.equal(r2.trim(), '{}');
-    const files = readdirSync(join(dir, 'queue'));
-    assert.deepEqual(files, ['conv-hook-1.json']);
+    assert.equal((await runStopHook(dir, payload)).trim(), '{}');
+    assert.deepEqual(readdirSync(join(dir, 'queue')), ['conv-hook-1.json']);
+
+    // 异常结束（用户中断等）不入队
+    rmSync(join(dir, 'queue'), { recursive: true, force: true });
+    await runStopHook(dir, JSON.stringify({ conversationId: 'conv-hook-2', terminationReason: 'USER_CANCELLED' }));
+    assert.equal(existsSync(join(dir, 'queue')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('Sidecar enforces UI token, isolates keys by origin, keeps /api/test draft-only, and refreshes unlock baseline', async () => {
+test('Sidecar serves a read-only status panel, minimal ops API, and wake-token CLI endpoints', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-st-sc-'));
-  const titles = new Map([['conv-a', ''], ['conv-b', '已有中文标题']]);
+  const titles = new Map([['conv-a', ''], ['conv-b', '已有中文标题'], ['conv-sub', '子代理']]);
   let failNextGetConv = false;
+  const seenInputs = [];
   const transcriptA = join(dir, 'conv-a.jsonl');
   writeFileSync(transcriptA, JSON.stringify({
     step_index: 0,
@@ -56,6 +55,18 @@ test('Sidecar enforces UI token, isolates keys by origin, keeps /api/test draft-
     type: 'USER_INPUT',
     content: '<USER_REQUEST>\n帮我整理下 Antigravity 插件架构\n</USER_REQUEST>',
   }) + '\n', 'utf8');
+  writeFileSync(join(dir, 'rules.md'), '格式：前缀｜短标题\n', 'utf8');
+  // 手动重命名不带 transcriptPath，走 <appDataDir>/brain/<cid>/.system_generated/logs 兜底路径
+  const brainLogs = join(dir, 'antigravity', 'brain', 'conv-b', '.system_generated', 'logs');
+  mkdirSync(brainLogs, { recursive: true });
+  writeFileSync(join(brainLogs, 'transcript.jsonl'), readFileSync(transcriptA, 'utf8'), 'utf8');
+  const configPath = join(dir, 'config.json');
+  writeJsonAtomic(configPath, {
+    provider: 'openai-compatible',
+    promptFile: 'rules.md',
+    note: '用户手写字段',
+    openai: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', apiKey: 'sk-super-secret-9876' },
+  });
 
   const apiClient = {
     isConfigured: () => true,
@@ -66,7 +77,7 @@ test('Sidecar enforces UI token, isolates keys by origin, keeps /api/test draft-
       }
       return {
         id: cid,
-        metadata: {},
+        metadata: cid === 'conv-sub' ? { parentConversationId: 'conv-a' } : {},
         annotations: titles.get(cid) ? { title: titles.get(cid) } : {},
         state: { summary: '首句原文' },
       };
@@ -75,9 +86,9 @@ test('Sidecar enforces UI token, isolates keys by origin, keeps /api/test draft-
       return {
         conversations: [...titles.entries()].map(([id, title]) => ({
           id,
-          metadata: {},
+          metadata: id === 'conv-sub' ? { parentConversationId: 'conv-a' } : {},
           annotations: title ? { title } : {},
-          state: { summary: '首句摘要', updateTime: new Date().toISOString() },
+          state: { updateTime: new Date().toISOString() },
         })),
       };
     },
@@ -88,157 +99,116 @@ test('Sidecar enforces UI token, isolates keys by origin, keeps /api/test draft-
   };
 
   const rt = createSidecarRuntime({
-    env: { AGY_SMART_TITLE_DATA_DIR: dir },
+    env: { AGY_SMART_TITLE_DATA_DIR: dir, ANTIGRAVITY_GEMINI_DIR: dir },
     uiToken: 'secret-ui-token',
     wakeToken: 'secret-wake-token',
     apiClient,
-    generateTitleImpl: async () => ({ title: 'Antigravity 插件架构梳理', rawText: 'Antigravity 插件架构梳理', model: 'mock-flash' }),
-    fetchModelsImpl: async () => ([
-      { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (gemini-3.5-flash-lite)' },
-      { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (gemini-4-hydrogen)' },
-    ]),
+    generateTitleImpl: async (_cfg, input) => {
+      seenInputs.push(input);
+      return { decision: 'rewrite', title: '实现｜Antigravity 插件架构梳理', rawText: '', model: 'mock-flash' };
+    },
   });
 
   const started = await rt.start(0);
   const base = `http://127.0.0.1:${started.port}`;
+  const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'secret-ui-token' };
+  const post = (path, body, extraHeaders = headers) => fetch(`${base}${path}`, { method: 'POST', headers: extraHeaders, body: JSON.stringify(body ?? {}) });
 
   try {
     // 1. 未带 UI_TOKEN 访问首页与 API 均应被拒
-    const rUnauth = await fetch(`${base}/`);
-    assert.equal(rUnauth.status, 401);
-    const rApiUnauth = await fetch(`${base}/api/status`);
-    assert.equal(rApiUnauth.status, 403);
+    assert.equal((await fetch(`${base}/`)).status, 401);
+    assert.equal((await fetch(`${base}/api/status`)).status, 403);
 
-    // 2. 带正确 token 可正常加载面板 HTML，且 /logo.svg 与 /favicon.ico 正常返回矢量图标
+    // 2. 带正确 token 可加载面板，非法 conversationId 不会被注入页面
     const rOkPage = await fetch(`${base}/?token=secret-ui-token&conversationId=conv-a`);
     assert.equal(rOkPage.status, 200);
     const html = await rOkPage.text();
     assert.ok(html.includes('Smart Title'));
-    assert.ok(html.includes('conv-a'));
-
+    assert.ok(html.includes('"activeConversationId":"conv-a"'));
+    const rBadCid = await (await fetch(`${base}/?token=secret-ui-token&conversationId=${encodeURIComponent('</script><x>')}`)).text();
+    assert.ok(rBadCid.includes('"activeConversationId":""'));
     const rLogo = await fetch(`${base}/logo.svg`);
     assert.equal(rLogo.status, 200);
     assert.ok((rLogo.headers.get('content-type') || '').includes('image/svg+xml'));
-    const logoSvg = await rLogo.text();
-    assert.ok(logoSvg.includes('<svg'));
 
-    const rFavicon = await fetch(`${base}/favicon.ico`);
-    assert.equal(rFavicon.status, 200);
-    assert.ok((rFavicon.headers.get('content-type') || '').includes('image/svg+xml'));
+    // 3. 状态接口：脱敏、命名规范来源、配置文件路径；不再提供配置编辑与模型拉取接口
+    const status = await (await fetch(`${base}/api/status`, { headers })).json();
+    assert.equal(status.readiness.ready, true);
+    assert.equal(status.configPath, configPath);
+    assert.equal(status.configExists, true);
+    assert.equal(status.prompt.source, 'file');
+    assert.equal(status.prompt.path, join(dir, 'rules.md'));
+    assert.equal(status.config.openai.apiKeyMasked, 'sk-***9876');
+    assert.equal(status.config.openai.apiKeySource, 'config');
+    assert.ok(!JSON.stringify(status).includes('sk-super-secret-9876'));
+    for (const removed of ['/api/config', '/api/models', '/api/backfill']) {
+      assert.equal((await post(removed, {})).status, 404);
+    }
+    assert.equal((await post('/internal/set-title', {}, { 'x-wake-token': 'secret-wake-token' })).status, 404);
 
-    // 3. 保存含密钥的配置，确认返回脱敏，且下次留空保存不丢密钥
-    const headers = { 'Content-Type': 'application/json', 'x-sidecar-token': 'secret-ui-token' };
-    const rSave1 = await fetch(`${base}/api/config`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        provider: 'openai-compatible',
-        openai: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', apiKey: 'sk-super-secret-9876' },
-      }),
-    });
-    const d1 = await rSave1.json();
-    assert.equal(d1.config.openai.hasSavedApiKey, true);
-    assert.equal(d1.config.openai.apiKeyMasked, 'sk-***9876');
-    assert.equal(d1.config.openai.apiKey, undefined);
-
-    const rSave2 = await fetch(`${base}/api/config`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ updateMode: 'smart-follow', openai: { model: 'deepseek-chat' } }),
-    });
-    const d2 = await rSave2.json();
-    assert.equal(d2.config.openai.apiKeyMasked, 'sk-***9876');
-
-    // 4. 模拟 Stop Hook 投递队列文件 + wake 唤醒，验证自动改名闭环
-    writeJsonAtomic(join(started.paths.queueDir, 'conv-a.json'), {
-      conversationId: 'conv-a',
-      transcriptPath: transcriptA,
-      queuedAt: Date.now(),
-    });
-    const rWake = await fetch(`${base}/internal/wake`, {
-      method: 'POST',
-      headers: { 'x-wake-token': 'secret-wake-token' },
-    });
-    assert.equal(rWake.status, 200);
+    // 4. 模拟 Stop Hook 投递队列 + wake 唤醒，验证自动改名闭环且带上 promptFile 规则
+    writeJsonAtomic(join(started.paths.queueDir, 'conv-a.json'), { conversationId: 'conv-a', transcriptPath: transcriptA, queuedAt: Date.now() });
+    assert.equal((await post('/internal/wake', {}, { 'x-wake-token': 'secret-wake-token' })).status, 200);
     await rt.drainQueue();
-    assert.equal(titles.get('conv-a'), 'Antigravity 插件架构梳理');
+    assert.equal(titles.get('conv-a'), '实现｜Antigravity 插件架构梳理');
+    assert.equal(seenInputs.at(-1).customRules, '格式：前缀｜短标题');
 
-    // 4.5 测试 /api/models 拉取模型端点
-    const rModels = await fetch(`${base}/api/models`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ config: { provider: 'gemini-api' } }),
-    });
-    assert.equal(rModels.status, 200);
-    const dModels = await rModels.json();
-    assert.equal(dModels.models.length, 2);
-    assert.equal(dModels.models[0].id, 'gemini-3.5-flash-lite');
+    // 5. /api/test 使用当前 config.json 与命名规范，且不计入预算
+    const budgetBefore = rt.stateStore.getBudgetSnapshot().callsToday;
+    const rTest = await post('/api/test', {});
+    assert.equal(rTest.status, 200);
+    const dTest = await rTest.json();
+    assert.equal(dTest.promptSource, 'file');
+    assert.equal(dTest.title, '实现｜Antigravity 插件架构梳理');
+    assert.equal(rt.stateStore.getBudgetSnapshot().callsToday, budgetBefore);
 
-    // 5. 切换 baseUrl 到不同 origin 时必须同时切断旧 Key、旧 apiKeyEnv 与旧 extraHeaders 继承
-    await fetch(`${base}/api/config`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        provider: 'openai-compatible',
-        openai: {
-          baseUrl: 'https://api.deepseek.com/v1',
-          apiKeyEnv: 'DEEPSEEK_API_KEY',
-          extraHeaders: { 'X-Vendor-Token': 'vendor-secret' },
-        },
-      }),
-    });
-    const rSwitchOrigin = await fetch(`${base}/api/config`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        provider: 'openai-compatible',
-        openai: { baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4.1-nano', apiKeyEnv: 'DEEPSEEK_API_KEY' },
-      }),
-    });
-    const dSwitch = await rSwitchOrigin.json();
-    assert.equal(dSwitch.config.openai.hasSavedApiKey, false);
-    assert.equal(dSwitch.config.openai.apiKeyMasked, '');
-    assert.equal(dSwitch.config.openai.apiKeyEnv, '');
-    assert.deepEqual(dSwitch.config.openai.extraHeaders, {});
+    // 6. 暂停/恢复只改 enabled，保留手写字段；非布尔参数拒绝
+    assert.equal((await post('/api/toggle', { enabled: 'no' })).status, 400);
+    const dToggle = await (await post('/api/toggle', { enabled: false })).json();
+    assert.equal(dToggle.config.enabled, false);
+    const savedRaw = JSON.parse(readFileSync(configPath, 'utf8'));
+    assert.equal(savedRaw.note, '用户手写字段');
+    assert.equal(savedRaw.openai.apiKey, 'sk-super-secret-9876');
+    assert.equal(savedRaw.enabled, false);
+    await post('/api/toggle', { enabled: true });
 
-    // 6. /api/test 仅在内存中合并草稿，不得覆写已保存的磁盘配置
-    const beforeTestCfg = loadConfig(started.paths.configPath);
-    const rTestDraft = await fetch(`${base}/api/test`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        config: {
-          provider: 'openai-compatible',
-          openai: { baseUrl: 'https://api.openai.com/v1', model: 'draft-only-model', apiKey: 'sk-draft-only-1234' },
-        },
-        uiLang: 'en',
-      }),
-    });
-    assert.equal(rTestDraft.status, 200);
-    const afterTestCfg = loadConfig(started.paths.configPath);
-    assert.equal(afterTestCfg.openai.model, beforeTestCfg.openai.model);
-    assert.equal(afterTestCfg.openai.apiKey, beforeTestCfg.openai.apiKey);
+    // 7. 会话列表过滤子代理会话
+    const dConv = await (await fetch(`${base}/api/conversations`, { headers })).json();
+    assert.deepEqual(dConv.conversations.map((c) => c.id).sort(), ['conv-a', 'conv-b']);
 
-    // 7. 面板解锁时同步刷新当前真实标题基线，且读宿主失败时应返回 502 并保留原锁
+    // 8. 面板解锁时同步刷新当前真实标题基线，且读宿主失败时应返回 502 并保留原锁
     rt.stateStore.upsertSession('conv-a', { userLocked: true });
     failNextGetConv = true;
-    const rUnlockFail = await fetch(`${base}/api/lock`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ conversationId: 'conv-a', locked: false }),
-    });
-    assert.equal(rUnlockFail.status, 502);
+    assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: false })).status, 502);
     assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, true);
-
     titles.set('conv-a', '手动调整后的标题');
-    const rUnlock = await fetch(`${base}/api/lock`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ conversationId: 'conv-a', locked: false }),
-    });
-    assert.equal(rUnlock.status, 200);
+    assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: false })).status, 200);
     assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, false);
     assert.equal(rt.stateStore.getSession('conv-a')?.lastAutoTitle, '手动调整后的标题');
+    assert.equal((await post('/api/lock', { conversationId: '../etc', locked: true })).status, 400);
+
+    // 9. 命令行运维端点必须携带 wakeToken；callSidecarCli 可完成 lock / rename / test
+    assert.equal((await post('/internal/cli/test', {}, { 'x-wake-token': 'wrong' })).status, 403);
+    assert.equal((await fetch(`${base}/internal/cli/test`)).status, 405);
+    const runtime = JSON.parse(readFileSync(started.paths.runtimePath, 'utf8'));
+    const cliLock = await callSidecarCli(runtime, '/internal/cli/lock', { conversationId: 'conv-b', locked: true });
+    assert.equal(cliLock.data.userLocked, true);
+    assert.equal(rt.stateStore.getSession('conv-b')?.userLocked, true);
+    const cliRename = await callSidecarCli(runtime, '/internal/cli/rename', { conversationId: 'conv-b' });
+    assert.equal(cliRename.data.result.action, 'updated');
+    assert.equal(titles.get('conv-b'), '实现｜Antigravity 插件架构梳理');
+    const cliTest = await callSidecarCli(runtime, '/internal/cli/test');
+    assert.equal(cliTest.data.ok, true);
+
+    // 10. config.json 写坏时：状态提示错误、插件按暂停处理、手动重命名与测试被拒绝
+    writeFileSync(configPath, '{ broken', 'utf8');
+    const brokenStatus = await (await fetch(`${base}/api/status`, { headers })).json();
+    assert.match(brokenStatus.configError, /不是合法/);
+    assert.equal(brokenStatus.config.enabled, false);
+    assert.equal((await post('/api/rename', { conversationId: 'conv-a' })).status, 400);
+    assert.equal((await post('/api/test', {})).status, 400);
+    assert.equal((await post('/api/toggle', { enabled: true })).status, 500);
+    assert.equal(readFileSync(configPath, 'utf8'), '{ broken');
   } finally {
     await rt.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -288,6 +258,22 @@ test('Sidecar disables UI/API when UI_TOKEN is missing and link-uninstall preser
       notifyImpl: async () => false,
     }), /拒绝清理未确认归属/);
     assert.equal(existsSync(join(foreignDir, 'config.json')), true);
+
+    // 实体目录升级安装必须清掉旧版 MCP / PreInvocation 遗留，否则宿主仍会加载已删除的组件
+    const oldInstall = join(dir, 'old-install');
+    mkdirSync(join(oldInstall, 'mcp'), { recursive: true });
+    mkdirSync(join(oldInstall, 'hooks'), { recursive: true });
+    writeFileSync(join(oldInstall, 'mcp_config.json'), '{}', 'utf8');
+    writeFileSync(join(oldInstall, 'mcp', 'server.mjs'), '', 'utf8');
+    writeFileSync(join(oldInstall, 'hooks', 'pre-invocation-hook.mjs'), '', 'utf8');
+    syncPluginFiles(oldInstall);
+    assert.equal(existsSync(join(oldInstall, 'mcp_config.json')), false);
+    assert.equal(existsSync(join(oldInstall, 'mcp')), false);
+    assert.equal(existsSync(join(oldInstall, 'hooks', 'pre-invocation-hook.mjs')), false);
+    assert.equal(existsSync(join(oldInstall, 'hooks', 'stop-hook.mjs')), true);
+    assert.equal(existsSync(join(oldInstall, 'sidecars', 'smart_title', 'main.mjs')), true);
+    assert.equal(existsSync(join(oldInstall, 'prompts', 'prefix-zh.md')), true);
+    assert.equal(existsSync(join(oldInstall, 'config.example.json')), true);
   } finally {
     await rt.stop();
     rmSync(dir, { recursive: true, force: true });

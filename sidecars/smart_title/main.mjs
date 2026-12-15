@@ -1,11 +1,12 @@
 /**
- * Smart Title 官方 Sidecar 守护进程与 Aux Pane 轻量配置面板服务端。
+ * Smart Title 官方 Sidecar 守护进程与 Aux Pane 极简状态面板服务端。
  *
  * 设计缘由：
  * - 宿主启动时自动拉起 Sidecar 并注入官方 ANTIGRAVITY_LS_ADDRESS、ANTIGRAVITY_CSRF_TOKEN、
  *   ANTIGRAVITY_SIDECAR_WEB_PORT 与 ANTIGRAVITY_SIDECAR_UI_TOKEN；
- * - 后端同时承担「消费 Stop Hook 队列」与「提供极简侧边栏设置页」两项职责，
- *   全链路零外部 npm 依赖，只调用官方公开 ConversationService 接口。
+ * - 后端负责「消费 Stop Hook 队列」与「只读状态 + 极简运维面板」，配置全部在本地 config.json 与 .md 文件中维护；
+ * - 命令行运维（lib/install-cli.mjs）通过 sidecar-runtime.json 中的本地 wakeToken 调用 /internal/cli/*；
+ * - 全链路零外部 npm 依赖，只调用官方公开 ConversationService 接口。
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
@@ -13,24 +14,39 @@ import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  PROVIDER_PRESETS,
   checkProviderReadiness,
-  loadConfig,
-  mergeConfigPatch,
-  saveConfigPatch,
+  loadConfigDetailed,
+  resolvePromptRules,
+  setEnabledFlag,
   toPublicConfig,
 } from '../../lib/config.mjs';
 import { ConversationApiClient } from '../../lib/conversation-api.mjs';
 import { ensureDir, getDataPaths, isSafeConversationId, readJsonSafe, writeJsonAtomic } from '../../lib/paths.mjs';
-import { fetchAvailableModels, generateTitle } from '../../lib/providers.mjs';
+import { generateTitle } from '../../lib/providers.mjs';
 import { isLoopbackHost, resolveProxyForUrl } from '../../lib/proxy-fetch.mjs';
-import { StateStore } from '../../lib/state.mjs';
+import { StateStore, readRecentActivities } from '../../lib/state.mjs';
 import { TitleEngine } from '../../lib/title-engine.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_HTML_PATH = join(SCRIPT_DIR, 'ui.html');
 const LOGO_SVG_PATH = join(SCRIPT_DIR, '..', '..', 'assets', 'logo.svg');
 const PKG_VERSION = readJsonSafe(join(SCRIPT_DIR, '..', '..', 'package.json'), {})?.version || '0.0.0';
+const RECENT_ACTIVITY_LIMIT = 20;
+
+const SAMPLE_EXCERPT_ZH = JSON.stringify({
+  totalUserTurns: 1,
+  recent: [
+    { role: 'user', text: '我的桌面端应用启动报错 fetch failed bad port，帮忙排查一下。' },
+    { role: 'assistant', text: '定位到本机动态端口段偏低，随机端口撞上了 Node fetch 禁止端口列表，建议恢复默认高端口段。' },
+  ],
+});
+const SAMPLE_EXCERPT_EN = JSON.stringify({
+  totalUserTurns: 1,
+  recent: [
+    { role: 'user', text: 'My desktop app crashed on startup with fetch failed bad port.' },
+    { role: 'assistant', text: 'Found the dynamic port range colliding with the Node fetch bad port list.' },
+  ],
+});
 
 function safeEqual(a, b) {
   const left = Buffer.from(String(a || ''), 'utf8');
@@ -38,7 +54,7 @@ function safeEqual(a, b) {
   return left.length > 0 && left.length === right.length && timingSafeEqual(left, right);
 }
 
-function readBodyJson(req, maxBytes = 256 * 1024) {
+function readBodyJson(req, maxBytes = 64 * 1024) {
   return new Promise((resolvePromise, reject) => {
     const chunks = [];
     let total = 0;
@@ -73,22 +89,6 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function readRecentActivities(logPath, limit = 25) {
-  try {
-    if (!existsSync(logPath)) return [];
-    const lines = readFileSync(logPath, 'utf8').trim().split(/\r?\n/).filter(Boolean);
-    return lines
-      .slice(-limit)
-      .reverse()
-      .map((line) => {
-        try { return JSON.parse(line); } catch { return null; }
-      })
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
 function isAllowedLoopbackHostHeader(hostHeader) {
   const raw = String(hostHeader || '').trim();
   if (!raw) return true;
@@ -107,7 +107,6 @@ export function createSidecarRuntime({
   env = process.env,
   apiClient,
   generateTitleImpl = generateTitle,
-  fetchModelsImpl = fetchAvailableModels,
   uiToken = env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '',
   wakeToken = randomBytes(16).toString('hex'),
   nowFn = Date.now,
@@ -121,12 +120,13 @@ export function createSidecarRuntime({
     csrfToken: env.ANTIGRAVITY_CSRF_TOKEN,
   });
   const stateStore = new StateStore(paths.statePath, paths.logPath, nowFn);
-  const getConfig = () => loadConfig(paths.configPath);
+  const getConfig = () => loadConfigDetailed(paths.configPath).config;
+  const getPromptRules = (config) => resolvePromptRules(config, env);
   const engine = new TitleEngine({
     getConfig,
     stateStore,
     apiClient: client,
-    remindersDir: paths.remindersDir,
+    getPromptRules,
     generateTitleImpl,
     env,
     nowFn,
@@ -199,12 +199,13 @@ export function createSidecarRuntime({
   }
 
   async function buildStatus() {
-    const config = getConfig();
+    const { config, exists: configExists, error: configError } = loadConfigDetailed(paths.configPath);
+    const section = config.provider === 'gemini-api' ? config.gemini : config.openai;
     let detectedProxy = '';
     try {
-      const sampleUrl = config.provider === 'gemini-api'
-        ? (config.gemini.baseUrl || 'https://generativelanguage.googleapis.com')
-        : (config.openai.baseUrl || 'https://api.openai.com');
+      const sampleUrl = section.baseUrl || (config.provider === 'gemini-api'
+        ? 'https://generativelanguage.googleapis.com'
+        : 'https://api.openai.com');
       const resolved = await resolveProxyForUrl(sampleUrl, {
         proxyMode: config.proxyMode,
         proxyUrl: config.proxyUrl,
@@ -213,20 +214,101 @@ export function createSidecarRuntime({
       if (resolved) detectedProxy = `${resolved.protocol}//${resolved.host}`;
     } catch {}
 
+    const prompt = getPromptRules(config);
     return {
       ok: true,
       version: PKG_VERSION,
       lsConnected: client.isConfigured(),
       inFlight: engine.inFlightCount > 0,
+      configPath: paths.configPath,
+      configExists,
+      configError,
       readiness: checkProviderReadiness(config, env),
       detectedProxy,
       config: toPublicConfig(config, env),
-      cachedModels: readJsonSafe(join(paths.dataDir, 'models-cache.json'), {}),
-      presets: PROVIDER_PRESETS,
+      prompt: { source: prompt.source, path: prompt.path, error: prompt.error, chars: prompt.rules.length },
       budget: stateStore.getBudgetSnapshot(),
-      activities: readRecentActivities(paths.logPath, 25),
+      activities: readRecentActivities(paths.logPath, RECENT_ACTIVITY_LIMIT),
       dataDir: paths.dataDir,
     };
+  }
+
+  /**
+   * 用固定示例摘录真实调用一次当前引擎（含生效的命名规范），验证 Key、网络、代理与输出协议；不计入预算。
+   */
+  async function runConnectivityTest() {
+    const { config, error: configError } = loadConfigDetailed(paths.configPath);
+    if (configError) return { status: 400, body: { ok: false, error: configError } };
+    const readiness = checkProviderReadiness(config, env);
+    if (!readiness.ready) {
+      return { status: 400, body: { ok: false, code: readiness.code, error: readiness.reason } };
+    }
+    const prompt = getPromptRules(config);
+    const t0 = nowFn();
+    const result = await generateTitleImpl(config, {
+      excerpt: config.language === 'en' ? SAMPLE_EXCERPT_EN : SAMPLE_EXCERPT_ZH,
+      targetLanguage: config.language,
+      titleLength: config.titleLength,
+      customRules: prompt.rules,
+    }, { env });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        title: result.title,
+        model: result.model,
+        usedFallback: Boolean(result.usedFallback),
+        durationMs: nowFn() - t0,
+        promptSource: prompt.source,
+        promptError: prompt.error,
+      },
+    };
+  }
+
+  async function runRename(cid) {
+    if (!isSafeConversationId(cid)) return { status: 400, body: { ok: false, error: '缺少或非法的 conversationId' } };
+    const { error: configError } = loadConfigDetailed(paths.configPath);
+    if (configError) return { status: 400, body: { ok: false, error: configError } };
+    const result = await engine.processConversation({ conversationId: cid, force: true, trigger: 'manual-ui' });
+    return {
+      status: result.action === 'error' ? 500 : 200,
+      body: { ok: result.action !== 'error', result, budget: stateStore.getBudgetSnapshot() },
+    };
+  }
+
+  async function runLock(cid, locked) {
+    if (!isSafeConversationId(cid)) return { status: 400, body: { ok: false, error: '缺少或非法的 conversationId' } };
+    const patch = { userLocked: locked };
+    // 解锁时同步刷新当前真实标题作为手改比对基线；若读取宿主失败则报错并保留原锁，避免旧基线导致下一轮立刻重锁
+    if (!locked && client.isConfigured()) {
+      try {
+        const fresh = await client.getConversation(cid);
+        patch.lastAutoTitle = String(fresh?.annotations?.title || '').trim();
+      } catch (err) {
+        return { status: 502, body: { ok: false, error: `读取最新会话标题失败，已保留锁定状态：${err.message}` } };
+      }
+    }
+    stateStore.upsertSession(cid, patch);
+    return { status: 200, body: { ok: true, conversationId: cid, userLocked: locked } };
+  }
+
+  async function listRecentConversations() {
+    if (!client.isConfigured()) return { ok: true, conversations: [], lsConnected: false };
+    const listRes = await client.listConversations({ pageSize: 20, includeArchived: false });
+    const rawList = Array.isArray(listRes?.conversations) ? listRes.conversations : [];
+    const conversations = rawList
+      .filter((conv) => !conv?.metadata?.parentConversationId)
+      .map((conv) => {
+        const session = stateStore.getSession(conv.id);
+        return {
+          id: conv.id,
+          title: String(conv?.annotations?.title || '').trim(),
+          updateTime: conv?.state?.updateTime || conv?.metadata?.createTime || '',
+          userLocked: Boolean(session?.userLocked),
+          autoUpdateCount: session?.autoUpdateCount || 0,
+        };
+      });
+    return { ok: true, conversations, lsConnected: true };
   }
 
   function checkApiAuth(req) {
@@ -245,45 +327,42 @@ export function createSidecarRuntime({
     }
     const method = req.method || 'GET';
 
-    // 1. 内部队列唤醒与优雅重启端点（仅允许携带本地 wakeToken 的 Hook / 安装器访问）
-    if (method === 'POST' && parsed.pathname === '/internal/wake') {
-      if (!safeEqual(req.headers['x-wake-token'], wakeToken)) {
-        return sendJson(res, 403, { ok: false, error: 'invalid wake token' });
-      }
-      sendJson(res, 200, { ok: true });
-      void drainQueue();
-      return;
-    }
-
-    if (method === 'POST' && parsed.pathname === '/internal/restart') {
-      if (!safeEqual(req.headers['x-wake-token'], wakeToken)) {
-        return sendJson(res, 403, { ok: false, error: 'invalid wake token' });
-      }
-      sendJson(res, 200, { ok: true, restarting: true });
-      setTimeout(() => {
-        void stop().finally(() => process.exit(0));
-      }, 60);
-      return;
-    }
-
-    if (method === 'POST' && parsed.pathname === '/internal/set-title') {
+    // 1. 内部端点：队列唤醒、优雅重启与命令行运维（仅允许携带本地 wakeToken 的 Hook / 安装器 / CLI 访问）
+    if (parsed.pathname.startsWith('/internal/')) {
+      if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
       if (!safeEqual(req.headers['x-wake-token'], wakeToken)) {
         return sendJson(res, 403, { ok: false, error: 'invalid wake token' });
       }
       try {
-        const body = await readBodyJson(req);
-        const result = await engine.applyDirectTitle({
-          conversationId: body?.conversationId,
-          trustedConversationId: body?.trustedConversationId || '',
-          title: body?.title,
-          trigger: body?.trigger || 'main-model-mcp',
-        });
-        return sendJson(res, result.action === 'error' ? 400 : 200, {
-          ok: result.action !== 'error',
-          result,
-        });
+        if (parsed.pathname === '/internal/wake') {
+          sendJson(res, 200, { ok: true });
+          void drainQueue();
+          return;
+        }
+        if (parsed.pathname === '/internal/restart') {
+          sendJson(res, 200, { ok: true, restarting: true });
+          setTimeout(() => {
+            void stop().finally(() => process.exit(0));
+          }, 60);
+          return;
+        }
+        if (parsed.pathname === '/internal/cli/test') {
+          const out = await runConnectivityTest();
+          return sendJson(res, out.status, out.body);
+        }
+        if (parsed.pathname === '/internal/cli/rename') {
+          const body = await readBodyJson(req);
+          const out = await runRename(String(body?.conversationId || '').trim());
+          return sendJson(res, out.status, out.body);
+        }
+        if (parsed.pathname === '/internal/cli/lock') {
+          const body = await readBodyJson(req);
+          const out = await runLock(String(body?.conversationId || '').trim(), Boolean(body?.locked));
+          return sendJson(res, out.status, out.body);
+        }
+        return sendJson(res, 404, { ok: false, error: '未知接口' });
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err?.message || String(err) });
+        return sendJson(res, 500, { ok: false, error: err?.message || '内部错误' });
       }
     }
 
@@ -303,7 +382,7 @@ export function createSidecarRuntime({
       return;
     }
 
-    // 2. Aux Pane 主界面（缺宿主 UI_TOKEN 时拒绝开放管理页面，避免暴露本机管理能力）
+    // 2. Aux Pane 状态面板（缺宿主 UI_TOKEN 时拒绝开放，避免暴露本机管理能力）
     if ((method === 'GET' || method === 'HEAD') && parsed.pathname === '/') {
       if (!hasUiAuth) {
         res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -323,7 +402,7 @@ export function createSidecarRuntime({
       const activeCid = parsed.searchParams.get('conversationId') || '';
       const bootData = JSON.stringify({
         token: normalizedUiToken,
-        activeConversationId: activeCid,
+        activeConversationId: isSafeConversationId(activeCid) ? activeCid : '',
       }).replace(/</g, '\\u003c');
       const html = readFileSync(UI_HTML_PATH, 'utf8')
         .replace('/*__BOOT_BOOTSTRAP__*/', `window.__AGY_SMART_TITLE__ = ${bootData};`);
@@ -337,7 +416,7 @@ export function createSidecarRuntime({
       return;
     }
 
-    // 3. 受令牌保护的管理 API
+    // 3. 受令牌保护的面板 API
     if (parsed.pathname.startsWith('/api/')) {
       if (!checkApiAuth(req)) {
         return sendJson(res, 403, { ok: false, error: '未授权的面板请求' });
@@ -348,174 +427,34 @@ export function createSidecarRuntime({
           return sendJson(res, 200, await buildStatus());
         }
 
-        if (method === 'POST' && parsed.pathname === '/api/config') {
-          const patch = await readBodyJson(req);
-          saveConfigPatch(paths.configPath, patch);
+        if (method === 'POST' && parsed.pathname === '/api/toggle') {
+          const body = await readBodyJson(req);
+          if (typeof body?.enabled !== 'boolean') {
+            return sendJson(res, 400, { ok: false, error: '缺少布尔字段 enabled' });
+          }
+          setEnabledFlag(paths.configPath, body.enabled);
           return sendJson(res, 200, await buildStatus());
         }
 
-        if (method === 'POST' && parsed.pathname === '/api/models') {
-          const body = await readBodyJson(req);
-          const effectiveConfig = mergeConfigPatch(getConfig(), body?.config);
-          const models = await fetchModelsImpl(effectiveConfig, { env });
-          const cachePath = join(paths.dataDir, 'models-cache.json');
-          const cache = readJsonSafe(cachePath, {}) || {};
-          cache[effectiveConfig.provider] = models;
-          writeJsonAtomic(cachePath, cache, { mode: 0o600 });
-          return sendJson(res, 200, { ok: true, provider: effectiveConfig.provider, models });
-        }
-
         if (method === 'POST' && parsed.pathname === '/api/test') {
-          const body = await readBodyJson(req);
-          // 仅在内存中合并草稿，不因测试提前覆盖磁盘正式配置
-          const effectiveConfig = body?.config
-            ? mergeConfigPatch(getConfig(), body.config)
-            : getConfig();
-          const isEnUi = typeof body?.uiLang === 'string' && !/^zh\b/i.test(body.uiLang);
-          if (effectiveConfig.provider === 'main-model') {
-            if (!client.isConfigured()) {
-              return sendJson(res, 400, { ok: false, error: isEnUi ? 'Sidecar not connected to host' : 'Sidecar 未连接宿主服务，暂时无法写入标题' });
-            }
-            return sendJson(res, 200, {
-              ok: true,
-              title: isEnUi ? 'MCP channel ready' : 'MCP 通道就绪，对话内将按间隔随主模型更新标题',
-              model: 'main-model',
-              usedFallback: false,
-              durationMs: 0,
-            });
-          }
-          const readiness = checkProviderReadiness(effectiveConfig, env);
-          if (!readiness.ready) {
-            return sendJson(res, 400, { ok: false, code: readiness.code, error: readiness.reason });
-          }
-          const t0 = nowFn();
-          const targetLanguage = effectiveConfig.language === 'auto'
-            ? (isEnUi ? 'en' : 'zh-CN')
-            : effectiveConfig.language;
-          const sampleExcerpt = targetLanguage === 'en'
-            ? '{"messages":[{"role":"user","text":"My desktop app crashed on startup with fetch failed bad port."},{"role":"assistant","text":"Found Windows dynamic port range 1024-15000 colliding with Node fetch bad port list."}]}'
-            : '{"messages":[{"role":"user","text":"我的桌面端应用启动报错 fetch failed bad port，帮忙排查一下。"},{"role":"assistant","text":"定位到本机 Windows 动态端口段偏低，随机端口撞上了 Node fetch 禁止端口列表，建议恢复默认高端口段。"}]}';
-          const result = await generateTitleImpl(effectiveConfig, {
-            excerpt: sampleExcerpt,
-            targetLanguage,
-            titleLength: effectiveConfig.titleLength,
-          }, { env });
-          return sendJson(res, 200, {
-            ok: true,
-            title: result.title,
-            model: result.model,
-            usedFallback: Boolean(result.usedFallback),
-            durationMs: nowFn() - t0,
-          });
+          const out = await runConnectivityTest();
+          return sendJson(res, out.status, out.body);
         }
 
         if (method === 'GET' && parsed.pathname === '/api/conversations') {
-          if (!client.isConfigured()) {
-            return sendJson(res, 200, { ok: true, conversations: [], lsConnected: false });
-          }
-          const listRes = await client.listConversations({ pageSize: 20, includeArchived: false });
-          const rawList = Array.isArray(listRes?.conversations) ? listRes.conversations : [];
-          const conversations = rawList.map((conv) => {
-            const title = String(conv?.annotations?.title || '').trim();
-            const summary = String(conv?.state?.summary || '').trim();
-            const session = stateStore.getSession(conv.id);
-            let badge = 'native';
-            if (!title) badge = 'missing';
-            else if (session?.userLocked) badge = 'locked';
-            else if ((session?.autoUpdateCount || 0) > 0 || session?.fallbackChecked) badge = 'auto';
-            return {
-              id: conv.id,
-              title,
-              summary: summary.slice(0, 120),
-              updateTime: conv?.state?.updateTime || conv?.metadata?.createTime || '',
-              runState: conv?.state?.runState || '',
-              badge,
-              userLocked: Boolean(session?.userLocked),
-              autoUpdateCount: session?.autoUpdateCount || 0,
-            };
-          });
-          return sendJson(res, 200, { ok: true, conversations, lsConnected: true });
+          return sendJson(res, 200, await listRecentConversations());
         }
 
         if (method === 'POST' && parsed.pathname === '/api/rename') {
           const body = await readBodyJson(req);
-          const cid = String(body?.conversationId || '').trim();
-          if (!isSafeConversationId(cid)) return sendJson(res, 400, { ok: false, error: '缺少或非法的 conversationId' });
-          const result = await engine.processConversation({
-            conversationId: cid,
-            force: true,
-            trigger: 'manual-ui',
-          });
-          return sendJson(res, result.action === 'error' ? 500 : 200, {
-            ok: result.action !== 'error',
-            result,
-            budget: stateStore.getBudgetSnapshot(),
-          });
+          const out = await runRename(String(body?.conversationId || '').trim());
+          return sendJson(res, out.status, out.body);
         }
 
         if (method === 'POST' && parsed.pathname === '/api/lock') {
           const body = await readBodyJson(req);
-          const cid = String(body?.conversationId || '').trim();
-          if (!isSafeConversationId(cid)) return sendJson(res, 400, { ok: false, error: '缺少或非法的 conversationId' });
-          const locked = Boolean(body?.locked);
-          const patch = { userLocked: locked };
-          // 解锁时同步刷新当前真实标题作为手改比对基线；若读取宿主失败则报错并保留原锁，避免旧基线导致下一轮立刻重锁
-          if (!locked && client.isConfigured()) {
-            try {
-              const fresh = await client.getConversation(cid);
-              patch.lastAutoTitle = String(fresh?.annotations?.title || '').trim();
-            } catch (err) {
-              return sendJson(res, 502, {
-                ok: false,
-                error: `读取最新会话标题失败，已保留锁定状态：${err.message}`,
-              });
-            }
-          }
-          stateStore.upsertSession(cid, patch);
-          return sendJson(res, 200, { ok: true, conversationId: cid, userLocked: locked });
-        }
-
-        if (method === 'POST' && parsed.pathname === '/api/backfill') {
-          const config = getConfig();
-          if (config.provider === 'main-model') {
-            return sendJson(res, 400, {
-              ok: false,
-              error: '随主模型更新模式在对话内实时触发；如需批量补全历史空标题，请先切换至 Gemini / OpenAI 外部 API。',
-            });
-          }
-          const readiness = checkProviderReadiness(config, env);
-          if (!readiness.ready) {
-            return sendJson(res, 400, { ok: false, error: readiness.reason });
-          }
-          if (!client.isConfigured()) {
-            return sendJson(res, 400, { ok: false, error: '未连接到 Antigravity 语言服务器' });
-          }
-
-          const body = await readBodyJson(req);
-          const limit = Math.max(1, Math.min(10, Number(body?.limit) || 5));
-          const listRes = await client.listConversations({ pageSize: 30, includeArchived: false });
-          const candidates = (listRes?.conversations || [])
-            .filter((c) => !c?.metadata?.parentConversationId && !String(c?.annotations?.title || '').trim())
-            .slice(0, limit);
-
-          const results = [];
-          for (const conv of candidates) {
-            const liveCfg = getConfig();
-            if (liveCfg.provider === 'main-model' || !checkProviderReadiness(liveCfg, env).ready) break;
-            const r = await engine.processConversation({
-              conversationId: conv.id,
-              force: false,
-              trigger: 'manual-backfill',
-            });
-            results.push({ conversationId: conv.id, ...r });
-          }
-          return sendJson(res, 200, {
-            ok: true,
-            scanned: candidates.length,
-            updated: results.filter((r) => r.action === 'updated').length,
-            results,
-            budget: stateStore.getBudgetSnapshot(),
-          });
+          const out = await runLock(String(body?.conversationId || '').trim(), Boolean(body?.locked));
+          return sendJson(res, out.status, out.body);
         }
 
         return sendJson(res, 404, { ok: false, error: '未知接口' });
