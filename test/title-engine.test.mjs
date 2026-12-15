@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -17,7 +17,7 @@ function writeTranscript(filePath, turns) {
   writeFileSync(filePath, lines.join('\n') + '\n', 'utf8');
 }
 
-function createHarness({ initialTitle = '', parentConversationId = '', configPatch = {} } = {}) {
+function createHarness({ initialTitle = '', parentConversationId = '', configPatch = {}, getPromptRules } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-st-eng-'));
   let nowMs = 1_700_000_000_000;
   const titles = new Map([['conv-1', initialTitle]]);
@@ -58,6 +58,7 @@ function createHarness({ initialTitle = '', parentConversationId = '', configPat
     apiClient,
     env: { AGY_SMART_TITLE_DATA_DIR: dir },
     nowFn: () => nowMs,
+    ...(getPromptRules ? { getPromptRules } : {}),
     generateTitleImpl: async (_cfg, input) => {
       modelCalls += 1;
       seenInputs.push(input);
@@ -146,7 +147,8 @@ test('reviews existing host titles once via LLM in fallback-only mode across all
     const r1 = await fr.engine.processConversation({ conversationId: 'conv-1', transcriptPath: fr.transcriptPath });
     assert.equal(r1.action, 'updated');
     assert.equal(fr.titles.get('conv-1'), 'Configuration React');
-    assert.equal(fr.getSeenInputs()[0].reviewCurrentTitle, 'React Configuration');
+    assert.equal(fr.getSeenInputs()[0].currentTitle, 'React Configuration');
+    assert.equal(fr.getSeenInputs()[0].keepMode, 'review');
     assert.equal(fr.getSeenInputs()[0].targetLanguage, 'auto');
 
     // 推进冷却并新增消息，fallback-only 已核验过，必须 0 调用跳过
@@ -298,6 +300,93 @@ test('computeTitleSimilarity suppresses minor phrasing jitter while protecting p
   assert.equal(computeTitleSimilarity('Enable production database deletion', 'Disable production database deletion'), 0);
   assert.equal(computeTitleSimilarity('开启生产环境自动清理', '关闭生产环境自动清理'), 0);
   assert.equal(computeTitleSimilarity('升级至 v0.2.0', '升级至 v0.3.0'), 0);
+  // 前缀切换与首次补前缀都代表阶段变化，不能被 0.72 阈值吞掉；同前缀内的微小措辞抖动仍视为相似
+  assert.equal(computeTitleSimilarity('方案｜Smart Title 插件改造', '实现｜Smart Title 插件改造'), 0);
+  assert.equal(computeTitleSimilarity('Smart Title 插件改造', '实现｜Smart Title 插件改造'), 0);
+  assert.equal(computeTitleSimilarity('实现｜Smart Title 插件改造', '实现|Smart Title 插件改造'), 1);
+  assert.ok(computeTitleSimilarity('实现｜Smart Title 插件改造', '实现｜Smart Title 插件改造落地') >= 0.72);
+});
+
+test('smart-follow passes currentTitle with keep mode, honors <keep/>, and applies prefix switches', async () => {
+  const h = createHarness({
+    initialTitle: '方案｜Smart Title 插件改造',
+    getPromptRules: () => ({ source: 'file', path: '/tmp/rules.md', rules: '前缀｜短标题', error: '' }),
+  });
+  try {
+    writeTranscript(h.transcriptPath, [
+      { role: 'user', text: '我们来设计 Smart Title 插件的改造方案' },
+      { role: 'user', text: '顺便问一下代理怎么设置' },
+    ]);
+    h.setNextModelKeep();
+    const kept = await h.engine.processConversation({ conversationId: 'conv-1', transcriptPath: h.transcriptPath });
+    assert.equal(kept.action, 'skipped');
+    assert.equal(kept.reason, 'follow-kept');
+    assert.equal(h.titles.get('conv-1'), '方案｜Smart Title 插件改造');
+    const firstInput = h.getSeenInputs()[0];
+    assert.equal(firstInput.keepMode, 'follow');
+    assert.equal(firstInput.currentTitle, '方案｜Smart Title 插件改造');
+    assert.equal(firstInput.customRules, '前缀｜短标题');
+    assert.equal(h.stateStore.getSession('conv-1')?.lastAutoTitle, '方案｜Smart Title 插件改造');
+
+    // 主线进入落地阶段：前缀切换应立即写回而不是被相似度阈值吞掉
+    h.advanceSec(600);
+    writeTranscript(h.transcriptPath, [
+      { role: 'user', text: '我们来设计 Smart Title 插件的改造方案' },
+      { role: 'user', text: '方案确认，开始动手实现' },
+    ]);
+    h.setNextModelTitle('实现｜Smart Title 插件改造');
+    const switched = await h.engine.processConversation({ conversationId: 'conv-1', transcriptPath: h.transcriptPath });
+    assert.equal(switched.action, 'updated');
+    assert.equal(h.titles.get('conv-1'), '实现｜Smart Title 插件改造');
+
+    // 手动强制重命名不开放 <keep/>，也不把旧标题交给模型
+    h.setNextModelTitle('实现｜Smart Title 插件改造联调');
+    await h.engine.processConversation({ conversationId: 'conv-1', transcriptPath: h.transcriptPath, force: true });
+    const forcedInput = h.getSeenInputs().at(-1);
+    assert.equal(forcedInput.keepMode, 'none');
+    assert.equal(forcedInput.currentTitle, '');
+  } finally {
+    h.cleanup();
+  }
+
+  // 首句原文兜底标题不走 follow，直接重新生成
+  const longFirst = '帮我看看这个 Antigravity 插件为什么在开启代理以后总是无法生成会话标题';
+  const raw = createHarness({ initialTitle: longFirst });
+  try {
+    writeTranscript(raw.transcriptPath, [{ role: 'user', text: longFirst }]);
+    raw.setNextModelTitle('问题｜代理下标题生成失败');
+    const r = await raw.engine.processConversation({ conversationId: 'conv-1', transcriptPath: raw.transcriptPath });
+    assert.equal(r.action, 'updated');
+    assert.equal(raw.getSeenInputs()[0].keepMode, 'none');
+  } finally {
+    raw.cleanup();
+  }
+});
+
+test('prompt file fallback is logged once per distinct error', async () => {
+  let promptError = 'promptFile 读取失败（/missing.md）：ENOENT，已回退内置默认规则';
+  const h = createHarness({
+    getPromptRules: () => ({ source: 'default', path: '', rules: '', error: promptError }),
+  });
+  try {
+    writeTranscript(h.transcriptPath, [{ role: 'user', text: '第一轮' }]);
+    await h.engine.processConversation({ conversationId: 'conv-1', transcriptPath: h.transcriptPath });
+    h.advanceSec(600);
+    writeTranscript(h.transcriptPath, [{ role: 'user', text: '第一轮' }, { role: 'user', text: '第二轮' }]);
+    await h.engine.processConversation({ conversationId: 'conv-1', transcriptPath: h.transcriptPath });
+    const warnings = () => readFileSync(join(h.dir, 'activity.jsonl'), 'utf8')
+      .trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.action === 'warning');
+    assert.equal(warnings().length, 1);
+    assert.equal(warnings()[0].reason, 'prompt-file-fallback');
+
+    promptError = 'promptFile 读取失败（/missing.md）：EACCES，已回退内置默认规则';
+    h.advanceSec(600);
+    writeTranscript(h.transcriptPath, [{ role: 'user', text: '第一轮' }, { role: 'user', text: '第二轮' }, { role: 'user', text: '第三轮' }]);
+    await h.engine.processConversation({ conversationId: 'conv-1', transcriptPath: h.transcriptPath });
+    assert.equal(warnings().length, 2);
+  } finally {
+    h.cleanup();
+  }
 });
 
 test('re-checks title and user lock before writing and preserves user locks across 400-session pruning', async () => {
