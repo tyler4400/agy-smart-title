@@ -262,6 +262,32 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
     assert.equal(rt.stateStore.getSession('conv-b')?.userLocked, false);
     assert.equal(rt.stateStore.getSession('conv-b')?.lastAutoTitle, '实现｜Antigravity 插件架构梳理');
 
+    // 并发竞态 D：解锁先通过 waitForInFlightWrite 进入 getConversation，随后重命名才启动 updateTitle；
+    // 解锁读到旧标题时检测到 hasInFlightWrite=true，必须等待写回落盘后重读新标题，绝不把旧标题写成基线
+    rt.stateStore.upsertSession('conv-b', { userLocked: true, lastAutoTitle: '写回前旧标题D' });
+    titles.set('conv-b', '写回前旧标题D');
+    let releaseUnlockReadD;
+    let releaseWriteD;
+    customGetConv = () => new Promise((r) => { releaseUnlockReadD = r; });
+    const pendingUnlockD = post('/api/lock', { conversationId: 'conv-b', locked: false });
+    await new Promise((r) => setTimeout(r, 10));
+    customUpdateTitle = (cid, title) => new Promise((r) => {
+      releaseWriteD = () => {
+        titles.set(cid, title);
+        r({ id: cid, annotations: { title } });
+      };
+    });
+    const pendingRenameD = post('/api/rename', { conversationId: 'conv-b' });
+    await new Promise((r) => setTimeout(r, 15));
+    // 此时 rename 已进入 inFlightWrites，先让解锁的旧 getConversation 返回旧标题，再放行写回
+    releaseUnlockReadD({ id: 'conv-b', annotations: { title: '写回前旧标题D' } });
+    await new Promise((r) => setTimeout(r, 10));
+    releaseWriteD();
+    assert.equal((await pendingRenameD).status, 200);
+    assert.equal((await pendingUnlockD).status, 200);
+    assert.equal(rt.stateStore.getSession('conv-b')?.userLocked, false);
+    assert.equal(rt.stateStore.getSession('conv-b')?.lastAutoTitle, '实现｜Antigravity 插件架构梳理');
+
     titles.set('conv-a', '手动调整后的标题');
     assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: false })).status, 200);
     assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, false);

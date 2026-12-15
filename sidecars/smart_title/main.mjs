@@ -394,28 +394,40 @@ export function createSidecarRuntime({
     const seq = (lockSeqByCid.get(cid) || 0) + 1;
     lockSeqByCid.set(cid, seq);
     const patch = { userLocked: locked };
-    // 解锁时先等待该会话在途的宿主写回结束，再读取最新真实标题作为手改比对基线，避免读到写入前旧标题导致下一轮误锁；
-    // 读取宿主失败、返回无效会话、期间有并发锁操作或标题已更新时，放弃过期请求并保留原状态
+    // 解锁时先等待该会话在途的宿主写回结束，再读取最新真实标题作为手改比对基线；
+    // 读完后在同步临界区内同时核对锁序号、会话 revision 与是否有新启动的在途写回（有则等写回落盘后重读），
+    // 彻底消除「解锁读到旧标题 -> 写回随后落盘」的空窗。
     if (!locked) {
       if (!client.isConfigured()) {
         return { status: 503, body: { ok: false, error: 'Sidecar 未连接宿主服务，无法读取当前标题，已保留锁定状态' } };
       }
-      await engine.waitForInFlightWrite(cid);
-      if (lockSeqByCid.get(cid) !== seq) {
-        return { status: 409, body: { ok: false, error: '解锁期间会话标题或锁定状态已变更，已放弃过期请求' } };
-      }
-      const revBeforeRead = stateStore.getSessionRevision(cid);
-      try {
-        const fresh = await client.getConversation(cid);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await engine.waitForInFlightWrite(cid);
+        if (lockSeqByCid.get(cid) !== seq) {
+          return { status: 409, body: { ok: false, error: '解锁期间会话标题或锁定状态已变更，已放弃过期请求' } };
+        }
+        const revBeforeRead = stateStore.getSessionRevision(cid);
+        let fresh;
+        try {
+          fresh = await client.getConversation(cid);
+        } catch (err) {
+          return { status: 502, body: { ok: false, error: `读取最新会话标题失败，已保留锁定状态：${err.message}` } };
+        }
         if (!fresh || typeof fresh !== 'object' || fresh.id !== cid) {
           return { status: 502, body: { ok: false, error: '宿主返回的会话数据无效或会话 ID 不匹配，已保留锁定状态' } };
         }
+        if (lockSeqByCid.get(cid) !== seq || stateStore.getSessionRevision(cid) !== revBeforeRead) {
+          return { status: 409, body: { ok: false, error: '解锁期间会话标题或锁定状态已变更，已放弃过期请求' } };
+        }
+        if (engine.hasInFlightWrite(cid)) {
+          if (attempt === 2) {
+            return { status: 409, body: { ok: false, error: '解锁期间会话正在写回标题，请稍后重试' } };
+          }
+          continue;
+        }
         patch.lastAutoTitle = String(fresh?.annotations?.title || '').trim();
-      } catch (err) {
-        return { status: 502, body: { ok: false, error: `读取最新会话标题失败，已保留锁定状态：${err.message}` } };
-      }
-      if (lockSeqByCid.get(cid) !== seq || stateStore.getSessionRevision(cid) !== revBeforeRead) {
-        return { status: 409, body: { ok: false, error: '解锁期间会话标题或锁定状态已变更，已放弃过期请求' } };
+        stateStore.upsertSession(cid, patch);
+        return { status: 200, body: { ok: true, conversationId: cid, userLocked: false } };
       }
     }
     stateStore.upsertSession(cid, patch);
