@@ -68,6 +68,7 @@ OpenAI-compatible presets: xAI Grok (`https://api.x.ai/v1`, `grok-4.20-non-reaso
 Requires a running Sidecar (uses the local token in `sidecar-runtime.json`):
 
 ```bash
+node lib/install-cli.mjs status          # install state + Sidecar health (LS connection, readiness, rules, budget)
 node lib/install-cli.mjs test            # one real call with a sample chat (not counted in budgets)
 node lib/install-cli.mjs logs [n]        # recent activity log
 node lib/install-cli.mjs rename <cid>    # rename a conversation now

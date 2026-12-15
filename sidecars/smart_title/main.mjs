@@ -346,6 +346,9 @@ export function createSidecarRuntime({
           }, 60);
           return;
         }
+        if (parsed.pathname === '/internal/cli/status') {
+          return sendJson(res, 200, await buildStatus());
+        }
         if (parsed.pathname === '/internal/cli/test') {
           const out = await runConnectivityTest();
           return sendJson(res, out.status, out.body);

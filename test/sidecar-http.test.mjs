@@ -199,6 +199,9 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
     assert.equal(titles.get('conv-b'), '实现｜Antigravity 插件架构梳理');
     const cliTest = await callSidecarCli(runtime, '/internal/cli/test');
     assert.equal(cliTest.data.ok, true);
+    const cliStatus = await callSidecarCli(runtime, '/internal/cli/status');
+    assert.equal(cliStatus.data.lsConnected, true);
+    assert.ok(!JSON.stringify(cliStatus.data).includes('sk-super-secret-9876'));
 
     // 10. config.json 写坏时：状态提示错误、插件按暂停处理、手动重命名与测试被拒绝
     writeFileSync(configPath, '{ broken', 'utf8');

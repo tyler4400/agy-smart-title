@@ -101,6 +101,7 @@ npm run uninstall:local
 需要 Antigravity 已启动且 Sidecar 在运行（通过 `sidecar-runtime.json` 里的本地令牌访问）：
 
 ```bash
+node lib/install-cli.mjs status             # 安装状态 + Sidecar 健康（LS 连通、就绪、命名规范来源、调用统计）
 node lib/install-cli.mjs test               # 用示例对话真实调用一次当前引擎（含命名规范），不计入预算
 node lib/install-cli.mjs logs [n]           # 查看最近 n 条活动日志（默认 20）
 node lib/install-cli.mjs rename <cid>       # 立即重命名指定会话
