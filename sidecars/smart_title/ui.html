@@ -89,8 +89,12 @@
     const $ = (id) => document.getElementById(id);
     let status = null;
     let conversations = [];
-    // 操作进行中时禁用全部操作按钮，轮询刷新不得重新启用，避免重复提交强制重命名
+    let selectedId = BOOT.activeConversationId || '';
+    let hasLoadedConversations = false;
+    // 操作进行中时禁用全部操作按钮；递增序号丢弃过期轮询响应，避免旧状态覆盖刚完成的操作
     let busy = false;
+    let statusSeq = 0;
+    let convSeq = 0;
 
     async function api(path, body) {
       const res = await fetch(path, {
@@ -180,7 +184,7 @@
     }
 
     function selectedConversation() {
-      return conversations.find((c) => c.id === $('convSelect').value) || null;
+      return conversations.find((c) => c.id === selectedId) || null;
     }
 
     function renderButtons() {
@@ -193,37 +197,69 @@
     }
 
     async function loadConversations() {
+      const seq = ++convSeq;
       try {
         const data = await api('/api/conversations');
+        if (seq !== convSeq) return;
         conversations = data.conversations || [];
         const select = $('convSelect');
-        const prev = select.value || BOOT.activeConversationId || '';
+        const hadSelection = Boolean(selectedId);
+        const stillExists = hadSelection && conversations.some((c) => c.id === selectedId);
         select.replaceChildren();
-        if (!conversations.length) select.append(el('option', data.lsConnected ? '没有会话' : 'LS 未连接，无法读取会话'));
-        for (const c of conversations) {
-          const label = `${c.id === BOOT.activeConversationId ? '★ ' : ''}${c.userLocked ? '🔒 ' : ''}${c.title || '（无标题）'}`;
-          const opt = el('option', label);
-          opt.value = c.id;
-          select.append(opt);
+        if (!conversations.length) {
+          selectedId = '';
+          const emptyOpt = el('option', data.lsConnected ? '没有会话' : 'LS 未连接，无法读取会话');
+          emptyOpt.value = '';
+          select.append(emptyOpt);
+        } else {
+          // 之前选中的会话被归档或移出前 20 条时，不静默切到列表第一项，防止用户误操作到其他会话
+          const lostSelection = hadSelection && !stillExists;
+          if (lostSelection) {
+            selectedId = '';
+            const ph = el('option', '原选中会话不在当前列表，请重新选择…');
+            ph.value = '';
+            select.append(ph);
+          } else if (!hadSelection && !hasLoadedConversations) {
+            selectedId = conversations[0].id;
+          } else if (!hadSelection) {
+            const ph = el('option', '请选择会话…');
+            ph.value = '';
+            select.append(ph);
+          }
+          for (const c of conversations) {
+            const label = `${c.id === BOOT.activeConversationId ? '★ ' : ''}${c.userLocked ? '🔒 ' : ''}${c.title || '（无标题）'}`;
+            const opt = el('option', label);
+            opt.value = c.id;
+            select.append(opt);
+          }
+          select.value = selectedId;
         }
-        if (conversations.some((c) => c.id === prev)) select.value = prev;
+        hasLoadedConversations = true;
       } catch (err) {
+        if (seq !== convSeq) return;
         showResult(`读取会话失败：${err.message}`, 'err');
       }
       renderButtons();
     }
 
     async function refresh() {
+      const seq = ++statusSeq;
       try {
-        renderStatus(await api('/api/status'));
+        const data = await api('/api/status');
+        if (seq !== statusSeq) return;
+        renderStatus(data);
       } catch (err) {
+        if (seq !== statusSeq) return;
         setChip('chipState', '状态读取失败', 'err');
         showResult(err.message, 'err');
       }
     }
 
     async function runAction(pendingText, fn) {
+      if (busy) return;
       busy = true;
+      statusSeq += 1;
+      convSeq += 1;
       renderButtons();
       showResult(pendingText);
       try {
@@ -231,8 +267,9 @@
       } catch (err) {
         showResult(err.message, 'err');
       } finally {
-        busy = false;
         await Promise.all([refresh(), loadConversations()]);
+        busy = false;
+        renderButtons();
       }
     }
 
@@ -260,7 +297,10 @@
       showResult(r.userLocked ? '已锁定：该会话不再自动改名' : '已解锁：以当前标题为新基线继续自动命名', 'ok');
     }));
 
-    $('convSelect').addEventListener('change', renderButtons);
+    $('convSelect').addEventListener('change', (e) => {
+      selectedId = e.target.value;
+      renderButtons();
+    });
 
     // 定时同步状态与会话列表（含 CLI 或自动锁定带来的外部变更），操作进行中暂停轮询
     refresh();

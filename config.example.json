@@ -9,6 +9,7 @@
   "promptFile": "~/.gemini/config/plugins/agy-smart-title/prompts/prefix-zh.md",
   "customPrompt": "",
   "separatorNormalize": true,
+  "stripCjkLatinSpace": true,
   "bannedPrefixes": ["Rule", "Test", "读票", "面试", "其它", "杂项", "综合"],
 
   "minIntervalSec": 120,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -154,11 +154,27 @@ test('buildTitlePrompts wraps custom naming rules with the managed XML protocol 
   assert.ok(!autoCustom.systemPrompt.includes('<keep/>'));
 });
 
-test('title format rules normalize separators and reject banned prefixes', () => {
+test('title format rules normalize separators, strip CJK-Latin spaces, and reject banned prefixes', () => {
   assert.deepEqual(splitTitlePrefix('方案 | 数据同步'), { hasSeparator: true, prefix: '方案', rest: '数据同步' });
   assert.equal(splitTitlePrefix('普通标题').hasSeparator, false);
   assert.deepEqual(applyTitleFormatRules('方案 | 数据同步'), { title: '方案 | 数据同步', error: '' });
   assert.deepEqual(applyTitleFormatRules('方案 | 数据同步', { separatorNormalize: true }), { title: '方案｜数据同步', error: '' });
+  assert.deepEqual(
+    applyTitleFormatRules('问题 | 桌面端启动 fetch failed 报错排查', { separatorNormalize: true, stripCjkLatinSpace: true }),
+    { title: '问题｜桌面端启动fetch failed报错排查', error: '' },
+  );
+  assert.deepEqual(
+    applyTitleFormatRules('探索｜C++ 模板、v0.4.0 版本、读取 .md 文件与 A 和 B', { stripCjkLatinSpace: true }),
+    { title: '探索｜C++模板、v0.4.0版本、读取.md文件与A和B', error: '' },
+  );
+  assert.deepEqual(
+    applyTitleFormatRules('实现｜React - 配置', { stripCjkLatinSpace: true }),
+    { title: '实现｜React - 配置', error: '' },
+  );
+  assert.deepEqual(
+    applyTitleFormatRules('Fix OAuth Callback Redirect', { stripCjkLatinSpace: true }),
+    { title: 'Fix OAuth Callback Redirect', error: '' },
+  );
   assert.equal(applyTitleFormatRules('rule｜写规则', { bannedPrefixes: ['Rule'] }).error, 'banned-prefix: Rule');
   assert.equal(applyTitleFormatRules('Rules engine 设计', { bannedPrefixes: ['Rule'] }).error, '');
 });
@@ -192,13 +208,21 @@ test('config loads xAI preset, apiKeyFile, prompt rules, invalid files and enabl
     assert.equal(resolveApiKeyDetailed(gateway.gemini, { GEMINI_API_KEY: 'AIzaEnvKey' }).key, '');
     assert.equal(sanitizeConfig({ gemini: { baseUrl: 'https://gateway.example.com/v1beta', apiKeyEnv: 'GW_KEY' } }).gemini.apiKeyEnv, 'GW_KEY');
     assert.equal(sanitizeConfig({}).gemini.apiKeyEnv, 'GEMINI_API_KEY');
-    const pub = toPublicConfig(sanitizeConfig({ proxyMode: 'custom', proxyUrl: 'http://user:pa55word@127.0.0.1:7890', gemini: { apiKeyFile: 'gemini.key' } }), env);
+    const pub = toPublicConfig(sanitizeConfig({
+      proxyMode: 'custom',
+      proxyUrl: 'http://user:pa55word@127.0.0.1:7890',
+      openai: { baseUrl: 'https://u:gwpass@gw.example.com/v1?api_key=qsecret' },
+      gemini: { apiKeyFile: 'gemini.key' },
+    }), env);
     assert.equal(pub.gemini.apiKey, undefined);
     assert.equal(pub.gemini.apiKeySource, 'file');
     assert.equal(pub.gemini.apiKeyMasked, 'AIz***1234');
     assert.equal(pub.proxyUrl, 'http://127.0.0.1:7890');
+    assert.equal(pub.openai.baseUrl, 'https://gw.example.com/v1');
     assert.ok(!JSON.stringify(pub).includes('AIzaFileKey1234'));
     assert.ok(!JSON.stringify(pub).includes('pa55word'));
+    assert.ok(!JSON.stringify(pub).includes('gwpass'));
+    assert.ok(!JSON.stringify(pub).includes('qsecret'));
 
     // 命名规范：promptFile > customPrompt > 默认；文件缺失时回退并返回错误；超过上限拒绝读取
     assert.equal(resolvePromptRules(createDefaultConfig(), env).source, 'default');
@@ -224,16 +248,47 @@ test('config loads xAI preset, apiKeyFile, prompt rules, invalid files and enabl
     assert.throws(() => setEnabledFlag(configPath, true), /不是合法/);
     assert.equal(readFileSync(configPath, 'utf8'), '{ "provider": "gemini-api", ');
 
-    // 旧版 main-model、未知 provider、非布尔 enabled：不静默改写成会外发的默认引擎，而是暂停并报错
+    // 旧版 main-model、未知 provider、非布尔 enabled：不静默改写成会外发的默认引擎，且不把任意对象序列化进错误
     for (const [raw, pattern] of [
       [{ provider: 'main-model' }, /main-model/],
       [{ provider: 'gemnii-api' }, /不支持的 provider/],
+      [{ provider: { apiKey: 'sk-never-leak-obj' } }, /object/],
       [{ enabled: 'false' }, /enabled/],
     ]) {
       writeFileSync(configPath, JSON.stringify(raw), 'utf8');
       const detailed = loadConfigDetailed(configPath);
       assert.equal(detailed.config.enabled, false);
       assert.match(detailed.error, pattern);
+      assert.ok(!detailed.error.includes('sk-never-leak-obj'));
+    }
+
+    // 旧版未创建 config.json（或未显式指定 provider）但存在 main-model 痕迹时，必须暂停并提示迁移
+    const legacyDir = mkdtempSync(join(tmpdir(), 'agy-st-legacy-'));
+    try {
+      const legacyConfig = join(legacyDir, 'config.json');
+      mkdirSync(join(legacyDir, 'reminders'));
+      const noFile = loadConfigDetailed(legacyConfig);
+      assert.equal(noFile.config.enabled, false);
+      assert.match(noFile.error, /main-model/);
+
+      writeFileSync(legacyConfig, JSON.stringify({ enabled: true }), 'utf8');
+      const noProvider = loadConfigDetailed(legacyConfig);
+      assert.equal(noProvider.config.enabled, false);
+      assert.match(noProvider.error, /main-model/);
+
+      // 显式指定新 provider 后正常启用
+      writeFileSync(legacyConfig, JSON.stringify({ enabled: true, provider: 'gemini-api' }), 'utf8');
+      const migrated = loadConfigDetailed(legacyConfig);
+      assert.equal(migrated.config.enabled, true);
+      assert.equal(migrated.error, '');
+
+      // 仅 state.json 中含 lastModel=main-model 也触发迁移保护
+      rmSync(join(legacyDir, 'reminders'), { recursive: true, force: true });
+      rmSync(legacyConfig, { force: true });
+      writeFileSync(join(legacyDir, 'state.json'), JSON.stringify({ sessions: { c1: { lastModel: 'main-model' } } }), 'utf8');
+      assert.equal(loadConfigDetailed(legacyConfig).config.enabled, false);
+    } finally {
+      rmSync(legacyDir, { recursive: true, force: true });
     }
 
     // 开关只改 enabled，保留用户手写的其他字段（含未知字段）
@@ -283,35 +338,65 @@ test('generateTitle falls back when the primary model returns a banned prefix an
     const kept = await generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', currentTitle: '问题｜端口冲突排查', keepMode: 'follow' });
     assert.equal(kept.decision, 'keep');
     await assert.rejects(() => generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', keepMode: 'follow' }), /invalid-title-format/);
-    // <keep/> 同样要过格式规则：当前标题命中禁用前缀视为无效；仅分隔符不规范时改写为规整后的标题
+    // <keep/> 同样要过格式规则：当前标题命中禁用前缀视为无效；仅分隔符或中英文空格不规范时改写为规整后的标题
     await assert.rejects(() => generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', currentTitle: '杂项｜登录失败', keepMode: 'review' }), /banned-prefix: 杂项/);
-    const normalized = await generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', currentTitle: '问题 | 端口冲突排查', keepMode: 'follow' });
+    const normalized = await generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN', currentTitle: '问题 | 端口 fetch failed 冲突', keepMode: 'follow' });
     assert.equal(normalized.decision, 'rewrite');
-    assert.equal(normalized.title, '问题｜端口冲突排查');
-    assert.equal(normalized.normalizedFromKeep, true);
+    assert.equal(normalized.title, '问题｜端口fetch failed冲突');
   } finally {
     await new Promise((r) => srv.close(r));
   }
 });
 
-test('upstream error bodies are redacted before reaching logs or API responses', async () => {
+test('upstream error bodies, malformed JSON, short keys, proxy creds, and missing apiKeyFile stay safe', async () => {
+  let requestsSeen = 0;
   const srv = createServer((req, res) => {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ error: `invalid key ${req.headers.authorization} / ${req.headers['x-vendor-token']}` }));
+    requestsSeen += 1;
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (body.model === 'bad-json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(`not-json ${req.headers.authorization}`);
+        return;
+      }
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: `invalid key ${req.headers.authorization} / ${req.headers['x-vendor-token']}` }));
+    });
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   try {
     const { port } = srv.address();
+    // 短密钥与短自定义请求头同样脱敏
     const cfg = sanitizeConfig({
       provider: 'openai-compatible',
-      openai: { baseUrl: `http://127.0.0.1:${port}/v1`, model: 'm', apiKey: 'sk-echoed-secret-777', extraHeaders: { 'X-Vendor-Token': 'vendor-secret-888' } },
+      openai: { baseUrl: `http://127.0.0.1:${port}/v1`, model: 'm', apiKey: 'k99', extraHeaders: { 'X-Vendor-Token': 'tok4' } },
     });
     await assert.rejects(() => generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN' }), (err) => {
       assert.match(err.message, /HTTP 401/);
-      assert.ok(!err.message.includes('sk-echoed-secret-777'));
-      assert.ok(!err.message.includes('vendor-secret-888'));
+      assert.ok(!err.message.includes('k99'));
+      assert.ok(!err.message.includes('tok4'));
       return true;
     });
+
+    // HTTP 200 返回含密钥的非法 JSON：不把 JSON.parse 原文带进错误
+    cfg.openai.model = 'bad-json';
+    cfg.openai.apiKey = 'sk-json-secret-999';
+    await assert.rejects(() => generateTitle(cfg, { excerpt: '{}', targetLanguage: 'zh-CN' }), (err) => {
+      assert.match(err.message, /非 JSON/);
+      assert.ok(!err.message.includes('sk-json-secret-999'));
+      return true;
+    });
+
+    // 显式 apiKeyFile 失效时拒绝发送无凭据请求（0 次请求到达上游）
+    const beforeMissing = requestsSeen;
+    const missingKeyCfg = sanitizeConfig({
+      provider: 'openai-compatible',
+      openai: { baseUrl: `http://127.0.0.1:${port}/v1`, model: 'm', apiKeyFile: '/nonexistent/openai.key' },
+    });
+    await assert.rejects(() => generateTitle(missingKeyCfg, { excerpt: '{}', targetLanguage: 'zh-CN' }), /apiKeyFile/);
+    assert.equal(requestsSeen, beforeMissing);
   } finally {
     await new Promise((r) => srv.close(r));
   }
@@ -367,7 +452,7 @@ test('openai-compatible omits max_tokens by default and switches to fallbackMode
     assert.equal(out.usedFallback, true);
     assert.equal(out.model, 'backup-flash');
     assert.equal(out.decision, 'rewrite');
-    assert.equal(out.title, 'Antigravity 智能标题插件开发');
+    assert.equal(out.title, 'Antigravity智能标题插件开发');
 
     // 主模型返回非 XML 报错文本时，也应自动判格式无效并回退到备用模型
     cfg.openai.model = 'primary-bad-format';
@@ -377,7 +462,13 @@ test('openai-compatible omits max_tokens by default and switches to fallbackMode
       titleLength: 'medium',
     });
     assert.equal(outBadFmt.usedFallback, true);
-    assert.equal(outBadFmt.title, 'Antigravity 智能标题插件开发');
+    assert.equal(outBadFmt.title, 'Antigravity智能标题插件开发');
+
+    // 显式关闭 stripCjkLatinSpace 时保留中英文空格
+    cfg.stripCjkLatinSpace = false;
+    cfg.openai.model = 'backup-flash';
+    const outSpaced = await generateTitle(cfg, { excerpt: '用户: 开发智能标题插件', targetLanguage: 'zh-CN' });
+    assert.equal(outSpaced.title, 'Antigravity 智能标题插件开发');
   } finally {
     await new Promise((r) => srv.close(r));
   }
@@ -438,13 +529,13 @@ test('gemini-api uses x-goog-api-key header, skips minimal on Gemini 4, and cach
     assert.deepEqual(seenConfigs[0].thinkingConfig, { thinkingLevel: 'minimal' });
     assert.deepEqual(seenConfigs[1].thinkingConfig, { thinkingLevel: 'low' });
     assert.equal(seenConfigs[2].thinkingConfig, undefined);
-    assert.equal(out1.title, '排查 Windows 端口冲突');
+    assert.equal(out1.title, '排查Windows端口冲突');
 
     // 第二次调用应直接命中内存缓存，仅发 1 次请求不再重复撞 400
     const out2 = await generateTitle(cfg, input);
     assert.equal(seenConfigs.length, 4);
     assert.equal(seenConfigs[3].thinkingConfig, undefined);
-    assert.equal(out2.title, '排查 Windows 端口冲突');
+    assert.equal(out2.title, '排查Windows端口冲突');
 
     // Gemini 4 模型应跳过 minimal 直接从 low 起步（仅 2 次：low -> omit）
     cfg.gemini.model = 'gemini-4-hydrogen';
@@ -528,11 +619,16 @@ test('proxy-fetch parses Windows registry proxy, bypasses loopback, and routes H
   });
   assert.equal(directRes, null);
 
-  // 自定义代理 URL 无效时必须明确抛错，不可静默降级为直连
+  // 自定义代理 URL 无效时必须明确抛错，且绝不把密码带进错误文本
   await assert.rejects(() => resolveProxyForUrl('https://generativelanguage.googleapis.com/v1beta', {
     proxyMode: 'custom',
-    proxyUrl: 'ftp://invalid-proxy',
-  }), /自定义代理地址无效/);
+    proxyUrl: 'socks5://alice:topsecret99@proxy.invalid:1080',
+  }), (err) => {
+    assert.match(err.message, /自定义代理地址无效/);
+    assert.ok(!err.message.includes('topsecret99'));
+    assert.ok(!err.message.includes('alice'));
+    return true;
+  });
 
   // 默认拒绝任何非本机远端明文 HTTP 请求（覆盖任意自定义凭据头）
   await assert.rejects(() => proxyFetch('http://example.invalid/v1/models', {

@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { callSidecarCli, syncPluginFiles, uninstallPlugin } from '../lib/install-cli.mjs';
 import { writeJsonAtomic } from '../lib/paths.mjs';
+import { readRecentActivities } from '../lib/state.mjs';
 import { createSidecarRuntime } from '../sidecars/smart_title/main.mjs';
 
 function runStopHook(dir, payload) {
@@ -47,6 +48,7 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
   const dir = mkdtempSync(join(tmpdir(), 'agy-st-sc-'));
   const titles = new Map([['conv-a', ''], ['conv-b', '已有中文标题'], ['conv-sub', '子代理']]);
   let failNextGetConv = false;
+  let customGetConv = null;
   const seenInputs = [];
   const transcriptA = join(dir, 'conv-a.jsonl');
   writeFileSync(transcriptA, JSON.stringify({
@@ -71,6 +73,11 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
   const apiClient = {
     isConfigured: () => true,
     async getConversation(cid) {
+      if (customGetConv) {
+        const fn = customGetConv;
+        customGetConv = null;
+        return fn(cid);
+      }
       if (failNextGetConv) {
         failNextGetConv = false;
         throw new Error('host ls unavailable');
@@ -176,11 +183,24 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
     const dConv = await (await fetch(`${base}/api/conversations`, { headers })).json();
     assert.deepEqual(dConv.conversations.map((c) => c.id).sort(), ['conv-a', 'conv-b']);
 
-    // 8. 面板解锁时同步刷新当前真实标题基线，且读宿主失败时应返回 502 并保留原锁
+    // 8. 面板解锁时同步刷新当前真实标题基线，且读宿主失败、返回无效对象或期间并发加锁时保留原锁
     rt.stateStore.upsertSession('conv-a', { userLocked: true });
     failNextGetConv = true;
     assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: false })).status, 502);
     assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, true);
+    customGetConv = async () => ({ id: 'other-conv', annotations: { title: '别的会话' } });
+    assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: false })).status, 502);
+    assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, true);
+    // 并发竞态：解锁等待 LS 期间又提交了锁定，过期解锁必须被拒绝（409）且最终保持锁定
+    let releaseGetConv;
+    customGetConv = () => new Promise((r) => { releaseGetConv = r; });
+    const pendingUnlock = post('/api/lock', { conversationId: 'conv-a', locked: false });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: true })).status, 200);
+    releaseGetConv({ id: 'conv-a', annotations: { title: '旧基线' } });
+    assert.equal((await pendingUnlock).status, 409);
+    assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, true);
+
     titles.set('conv-a', '手动调整后的标题');
     assert.equal((await post('/api/lock', { conversationId: 'conv-a', locked: false })).status, 200);
     assert.equal(rt.stateStore.getSession('conv-a')?.userLocked, false);
@@ -217,7 +237,7 @@ test('Sidecar serves a read-only status panel, minimal ops API, and wake-token C
     assert.equal(brokenStatus.config.enabled, false);
     assert.equal((await post('/api/rename', { conversationId: 'conv-a' })).status, 400);
     assert.equal((await post('/api/test', {})).status, 400);
-    assert.equal((await post('/api/toggle', { enabled: true })).status, 500);
+    assert.equal((await post('/api/toggle', { enabled: true })).status, 400);
     assert.equal(readFileSync(configPath, 'utf8'), '{ broken');
   } finally {
     await rt.stop();
@@ -303,6 +323,59 @@ test('Sidecar disables UI/API when UI_TOKEN is missing and link-uninstall preser
     assert.equal(existsSync(join(oldInstall, 'sidecars', 'smart_title', 'main.mjs')), true);
     assert.equal(existsSync(join(oldInstall, 'prompts', 'prefix-zh.md')), true);
     assert.equal(existsSync(join(oldInstall, 'config.example.json')), true);
+
+    // 通过符号链接路径调用 install-cli.mjs 同样能正常执行而非静默退出 0
+    const repoLink = join(dir, 'repo-link');
+    symlinkSync(resolve('.'), repoLink, process.platform === 'win32' ? 'junction' : 'dir');
+    const linkedCli = await new Promise((res) => {
+      execFile(process.execPath, [join(repoLink, 'lib', 'install-cli.mjs'), 'rename', 'conv-x'], {
+        env: { ...process.env, AGY_SMART_TITLE_DATA_DIR: dir, GEMINI_API_KEY: '' },
+      }, (err, stdout) => res({ code: err ? err.code : 0, stdout }));
+    });
+    assert.equal(linkedCli.code, 1);
+    assert.match(linkedCli.stdout, /provider-not-ready|ls-not-connected/);
+    rmSync(repoLink, { force: true });
+
+    // 日志尾部读取起点恰好落在完整记录边界（前 1 字节为换行）时不丢弃该记录
+    const logPath = join(dir, 'boundary.jsonl');
+    const firstRec = JSON.stringify({ action: 'skipped', reason: 'old' }) + '\n';
+    const secondRec = JSON.stringify({ action: 'updated', title: 'x'.repeat(200) }) + '\n';
+    writeFileSync(logPath, firstRec + secondRec, 'utf8');
+    const tail = readRecentActivities(logPath, 5, Buffer.byteLength(secondRec));
+    assert.equal(tail.length, 1);
+    assert.equal(tail[0].action, 'updated');
+  } finally {
+    await rt.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Sidecar status probe times out hanging LS cleanly without failing CLI reachability', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-st-hang-'));
+  const rt = createSidecarRuntime({
+    env: { AGY_SMART_TITLE_DATA_DIR: dir },
+    uiToken: 't',
+    wakeToken: 'w',
+    lsProbeTimeoutMs: 120,
+    apiClient: {
+      isConfigured: () => true,
+      listConversations: () => new Promise(() => {}),
+    },
+  });
+  const started = await rt.start(0);
+  try {
+    const t0 = Date.now();
+    const res = await callSidecarCli(
+      { port: started.port, wakeToken: 'w' },
+      '/internal/cli/status',
+      {},
+      2000,
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.data.lsConfigured, true);
+    assert.equal(res.data.lsConnected, false);
+    assert.match(res.data.lsError, /超时/);
+    assert.ok(Date.now() - t0 < 1500);
   } finally {
     await rt.stop();
     rmSync(dir, { recursive: true, force: true });

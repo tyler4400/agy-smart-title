@@ -41,7 +41,7 @@
 - **Custom naming rules** via `promptFile` (external `.md`) or `customPrompt` (inline). The plugin wraps them with the managed XML protocol and prompt-injection guard. A 13-prefix Chinese template ships in [`prompts/prefix-zh.md`](./prompts/prefix-zh.md).
 - **`<keep/>` in `smart-follow`**: when a non-placeholder title exists, it is sent along so the model can keep it if it still matches the main thread.
 - **Prefix switches are never swallowed** by the 0.72 similarity guard (`方案｜…` → `实现｜…`, or adding a missing prefix).
-- **Optional format rules**: `separatorNormalize` and `bannedPrefixes` (banned results fall back to the backup model or skip the turn).
+- **Format rules**: `stripCjkLatinSpace` (enabled by default) removes spaces between Chinese and English while keeping spaces between English words; optional `separatorNormalize` and `bannedPrefixes` (banned results fall back to the backup model or skip the turn).
 - **Guardrails**: manual-rename locking, double-checked writes, budgets, HTTPS-only remote keys, and auto-pause when `config.json` is malformed.
 - **Zero dependencies**, pure Node.js ESM.
 

@@ -43,7 +43,7 @@
 - **自定义命名规范**：`promptFile`（外部 `.md`）或 `customPrompt`（内联）只写业务规则；插件自动包上 XML 输出协议与防 Prompt Injection 声明，用户写不坏解析逻辑。仓库自带 [`prompts/prefix-zh.md`](./prompts/prefix-zh.md) 的 13 前缀 `前缀｜短标题` 模板。
 - **防跑偏 `<keep/>`**：`smart-follow` 下已有非首句兜底标题时，会把当前标题一并交给模型；若仍贴合全文主线，模型返回 `<keep/>` 直接跳过，避免顺口追问打乱标题。
 - **前缀切换不被吞**：`方案｜…` → `实现｜…` 或首次补上前缀时，不再被 0.72 相似度防抖误判为「差不多」。
-- **可选格式规整**：`separatorNormalize` 把半角 `|` 统一为全角 `｜`；`bannedPrefixes` 命中时视为格式无效，自动换备用模型或本轮跳过。
+- **格式规整与约束**：`stripCjkLatinSpace`（默认开启）去掉中文与英文之间的多余空格并保留英文词间空格；可选 `separatorNormalize` 把半角 `|` 统一为全角 `｜`；可选 `bannedPrefixes` 命中时视为格式无效，自动换备用模型或本轮跳过。
 - **安全与护栏**：手动改名自动锁定、写回前双检、冷却与预算上限、远端禁止明文 HTTP 发送密钥、配置文件写坏时自动暂停而不是悄悄回落默认值。
 - **全自动代理**：识别 `HTTPS_PROXY` / `HTTP_PROXY` 与 Windows 系统代理，固定直连 `127.0.0.1` / `localhost`。
 - **零依赖**：纯 Node.js ESM，零第三方 npm 依赖。
@@ -80,7 +80,7 @@ npm run uninstall:local
 | `language` | `auto` / `zh-CN` / `en`；使用自定义规范且为 `auto` 时，语种交给规范自行约定 |
 | `promptFile` | 命名规范 `.md` 文件，支持 `~/`、绝对路径，相对路径按数据目录解析；上限 32 KiB，读取失败时回退 `customPrompt` 或内置规则并在面板提示 |
 | `customPrompt` | 内联命名规范，未设 `promptFile` 时生效 |
-| `separatorNormalize` / `bannedPrefixes` | 可选格式规整与禁用前缀，默认关闭 |
+| `stripCjkLatinSpace` / `separatorNormalize` / `bannedPrefixes` | 中英文去空格（默认 `true`）、半角 `|` 规整（默认 `false`）、禁用前缀列表（默认空） |
 | `gemini.*` / `openai.*` | `baseUrl`、`model`、`fallbackModel`、`thinkingMode`，以及 Key 来源 |
 | `minIntervalSec`、`maxCallsPerHour`、`maxCallsPerDay`、`maxAutoUpdatesPerSession` | 冷却与预算护栏 |
 

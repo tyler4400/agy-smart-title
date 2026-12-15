@@ -15,6 +15,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   checkProviderReadiness,
+  collectConfigSecrets,
   loadConfigDetailed,
   resolvePromptRules,
   setEnabledFlag,
@@ -22,7 +23,7 @@ import {
 } from '../../lib/config.mjs';
 import { ConversationApiClient } from '../../lib/conversation-api.mjs';
 import { ensureDir, getDataPaths, isSafeConversationId, readJsonSafe, writeJsonAtomic } from '../../lib/paths.mjs';
-import { generateTitle } from '../../lib/providers.mjs';
+import { generateTitle, redactSecrets } from '../../lib/providers.mjs';
 import { isLoopbackHost, resolveProxyForUrl } from '../../lib/proxy-fetch.mjs';
 import { StateStore, readRecentActivities } from '../../lib/state.mjs';
 import { TitleEngine } from '../../lib/title-engine.mjs';
@@ -109,6 +110,7 @@ export function createSidecarRuntime({
   generateTitleImpl = generateTitle,
   uiToken = env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '',
   wakeToken = randomBytes(16).toString('hex'),
+  lsProbeTimeoutMs = 2000,
   nowFn = Date.now,
 } = {}) {
   const paths = getDataPaths(env);
@@ -121,14 +123,13 @@ export function createSidecarRuntime({
     csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || '',
   });
   const stateStore = new StateStore(paths.statePath, paths.logPath, nowFn);
-  const getConfig = () => loadConfigDetailed(paths.configPath).config;
+  const getConfigState = () => loadConfigDetailed(paths.configPath);
   const getPromptRules = (config) => resolvePromptRules(config, env);
   const engine = new TitleEngine({
-    getConfig,
+    getConfigState,
     stateStore,
     apiClient: client,
     getPromptRules,
-    getConfigError: () => loadConfigDetailed(paths.configPath).error,
     generateTitleImpl,
     env,
     nowFn,
@@ -138,6 +139,7 @@ export function createSidecarRuntime({
   const normalizedUiToken = String(uiToken || '').trim();
   const hasUiAuth = Boolean(normalizedUiToken);
   const instanceToken = `${process.pid}:${nowFn()}:${randomBytes(4).toString('hex')}`;
+  const lockSeqByCid = new Map();
   let drainingQueue = false;
   let stopping = false;
 
@@ -200,8 +202,27 @@ export function createSidecarRuntime({
     }
   }
 
+  async function probeLs() {
+    let timer = null;
+    try {
+      await Promise.race([
+        client.listConversations({ pageSize: 1, includeArchived: false, timeoutMs: lsProbeTimeoutMs }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`LS 健康探测超时 (${lsProbeTimeoutMs}ms)`)), lsProbeTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      return { connected: true, error: '' };
+    } catch (err) {
+      return { connected: false, error: err?.message || String(err) };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function buildStatus() {
-    const { config, exists: configExists, error: configError } = loadConfigDetailed(paths.configPath);
+    const { config, exists: configExists, error: configError } = getConfigState();
+    if (configExists) engine.seenConfigFile = true;
     const section = config.provider === 'gemini-api' ? config.gemini : config.openai;
     let detectedProxy = '';
     try {
@@ -217,18 +238,13 @@ export function createSidecarRuntime({
     } catch {}
 
     const prompt = getPromptRules(config);
-    // isConfigured 只说明宿主注入了地址与 CSRF 令牌，再用一次轻量 ListConversations 确认 LS 真实可达
+    // isConfigured 只说明宿主注入了地址与 CSRF 令牌，再用独立短超时的轻量 ListConversations 确认 LS 真实可达
     const lsConfigured = client.isConfigured();
-    let lsConnected = false;
-    let lsError = lsConfigured ? '' : '缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN';
-    if (lsConfigured) {
-      try {
-        await client.listConversations({ pageSize: 1, includeArchived: false });
-        lsConnected = true;
-      } catch (err) {
-        lsError = err.message;
-      }
-    }
+    const lsProbe = lsConfigured
+      ? await probeLs()
+      : { connected: false, error: '缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN' };
+    const lsConnected = lsProbe.connected;
+    const lsError = lsProbe.error;
     return {
       ok: true,
       version: PKG_VERSION,
@@ -253,7 +269,7 @@ export function createSidecarRuntime({
    * 用固定示例摘录真实调用一次当前引擎（含生效的命名规范），验证 Key、网络、代理与输出协议；不计入预算。
    */
   async function runConnectivityTest() {
-    const { config, error: configError } = loadConfigDetailed(paths.configPath);
+    const { config, error: configError } = getConfigState();
     if (configError) return { status: 400, body: { ok: false, error: configError } };
     const readiness = checkProviderReadiness(config, env);
     if (!readiness.ready) {
@@ -261,12 +277,20 @@ export function createSidecarRuntime({
     }
     const prompt = getPromptRules(config);
     const t0 = nowFn();
-    const result = await generateTitleImpl(config, {
-      excerpt: config.language === 'en' ? SAMPLE_EXCERPT_EN : SAMPLE_EXCERPT_ZH,
-      targetLanguage: config.language,
-      titleLength: config.titleLength,
-      customRules: prompt.rules,
-    }, { env });
+    let result;
+    try {
+      result = await generateTitleImpl(config, {
+        excerpt: config.language === 'en' ? SAMPLE_EXCERPT_EN : SAMPLE_EXCERPT_ZH,
+        targetLanguage: config.language,
+        titleLength: config.titleLength,
+        customRules: prompt.rules,
+      }, { env });
+    } catch (err) {
+      return {
+        status: 502,
+        body: { ok: false, error: redactSecrets(err?.message || String(err), collectConfigSecrets(config, env)) },
+      };
+    }
     return {
       status: 200,
       body: {
@@ -283,9 +307,12 @@ export function createSidecarRuntime({
 
   async function runRename(cid) {
     if (!isSafeConversationId(cid)) return { status: 400, body: { ok: false, error: '缺少或非法的 conversationId' } };
-    const { error: configError } = loadConfigDetailed(paths.configPath);
+    const { error: configError } = getConfigState();
     if (configError) return { status: 400, body: { ok: false, error: configError } };
     const result = await engine.processConversation({ conversationId: cid, force: true, trigger: 'manual-ui' });
+    if (result.reason === 'config-invalid' || result.reason === 'config-missing') {
+      return { status: 400, body: { ok: false, error: result.detail || result.reason, result, budget: stateStore.getBudgetSnapshot() } };
+    }
     return {
       status: result.action === 'error' ? 500 : 200,
       body: { ok: result.action !== 'error', result, budget: stateStore.getBudgetSnapshot() },
@@ -295,17 +322,25 @@ export function createSidecarRuntime({
   async function runLock(cid, locked) {
     if (!isSafeConversationId(cid)) return { status: 400, body: { ok: false, error: '缺少或非法的 conversationId' } };
     if (typeof locked !== 'boolean') return { status: 400, body: { ok: false, error: '缺少布尔字段 locked' } };
+    const seq = (lockSeqByCid.get(cid) || 0) + 1;
+    lockSeqByCid.set(cid, seq);
     const patch = { userLocked: locked };
-    // 解锁时必须同步刷新当前真实标题作为手改比对基线；读取宿主失败或未连接时报错并保留原锁，避免旧基线导致下一轮立刻重锁
+    // 解锁时必须同步刷新当前真实标题作为手改比对基线；读取宿主失败、返回无效会话或期间有更新的锁操作时，保留原状态不盲写
     if (!locked) {
       if (!client.isConfigured()) {
         return { status: 503, body: { ok: false, error: 'Sidecar 未连接宿主服务，无法读取当前标题，已保留锁定状态' } };
       }
       try {
         const fresh = await client.getConversation(cid);
+        if (!fresh || typeof fresh !== 'object' || fresh.id !== cid) {
+          return { status: 502, body: { ok: false, error: '宿主返回的会话数据无效或会话 ID 不匹配，已保留锁定状态' } };
+        }
         patch.lastAutoTitle = String(fresh?.annotations?.title || '').trim();
       } catch (err) {
         return { status: 502, body: { ok: false, error: `读取最新会话标题失败，已保留锁定状态：${err.message}` } };
+      }
+      if (lockSeqByCid.get(cid) !== seq) {
+        return { status: 409, body: { ok: false, error: '解锁期间锁定状态已变更，已放弃过期请求' } };
       }
     }
     stateStore.upsertSession(cid, patch);
@@ -455,6 +490,8 @@ export function createSidecarRuntime({
           if (typeof body?.enabled !== 'boolean') {
             return sendJson(res, 400, { ok: false, error: '缺少布尔字段 enabled' });
           }
+          const { error: configError } = getConfigState();
+          if (configError) return sendJson(res, 400, { ok: false, error: configError });
           setEnabledFlag(paths.configPath, body.enabled);
           return sendJson(res, 200, await buildStatus());
         }

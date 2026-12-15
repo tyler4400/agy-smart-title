@@ -13,7 +13,7 @@ Fork maintained by [tyler4400](https://github.com/tyler4400/agy-smart-title).
 ### Added
 - **Custom naming rules**: `promptFile` (external `.md`, `~/` or data-dir-relative, 32 KiB cap, falls back with a visible warning) and `customPrompt`. Rules are wrapped in `<naming_rules>` inside the plugin-managed XML protocol and injection guard.
 - **`<keep/>` drift protection in `smart-follow`**: existing non-placeholder titles are sent as untrusted `currentTitle`, letting the model keep a title that still matches the main thread.
-- **Optional format rules**: `separatorNormalize` and `bannedPrefixes` (banned results are treated as invalid format and fall back / skip).
+- **Format rules**: `stripCjkLatinSpace` (enabled by default, removes spaces between Chinese and English while preserving spaces between English words), plus optional `separatorNormalize` and `bannedPrefixes` (banned results are treated as invalid format and fall back / skip).
 - **`apiKeyFile`** key source (`apiKey` > `apiKeyFile` > `apiKeyEnv`) and the **xAI Grok** preset.
 - **Minimal status panel** and CLI operations (`test`, `logs`, `rename`, `lock`, `unlock`) via wake-token protected `/internal/cli/*` endpoints.
 - `config.example.json` and the `prompts/prefix-zh.md` 13-prefix template.
@@ -25,6 +25,7 @@ Fork maintained by [tyler4400](https://github.com/tyler4400/agy-smart-title).
 - `apiKeyFile` failures no longer fall back to environment variables, custom Gemini gateways no longer inherit the default `GEMINI_API_KEY`, upstream error bodies are redacted, and the status view uses a field whitelist (proxy credentials stripped).
 - Forced renames keep locks added while they run, `<keep/>` respects `bannedPrefixes` / `separatorNormalize`, short raw first prompts are treated as placeholder titles, and symbol prefixes (`C++` vs `C#`) count as prefix switches.
 - Unlock requires a live host read and a boolean `locked`; CLI `status` validates the Sidecar response and probes LS reachability; CLI `rename` exits non-zero unless a title was written; activity logs are tail-read and sanitized for terminals; the panel no longer re-enables buttons mid-operation and refreshes conversation lock state.
+- Hardened config/upgrade safety and race conditions: legacy `main-model` traces (`reminders/`, `main-model-reminders.json`, or `lastModel: "main-model"`) without an explicit `provider` now pause with a migration prompt; `TitleEngine` uses single-read config snapshots re-checked before every HTTP request (and refuses to fall back to defaults if an existing `config.json` disappears); proxy/endpoint/JSON/short-secret errors are redacted; unlock validates the returned conversation ID and rejects stale concurrent unlock results; LS health probe uses a dedicated 2 s timeout; plugin-generated short titles are not re-classified as raw first-message fallbacks; symlinked CLI invocations resolve `realpathSync`; tail log reads check the preceding newline boundary; the panel drops stale poll responses and never silently switches targets when a selected conversation leaves the top 20.
 
 ## [0.3.3] - 2026-12-05
 

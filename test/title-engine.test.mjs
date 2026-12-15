@@ -348,16 +348,84 @@ test('config errors block even forced renames, forced renames keep newly added l
     short.cleanup();
   }
 
-  // 模型 <keep/> 但分隔符被规整而改写时，不能被相似度防抖吞掉
-  const norm = createHarness({ initialTitle: '实现 | Smart Title 插件改造' });
+  // 当前标题有半角 | 或中英文多余空格时，格式修正改写不能被 0.72 相似度防抖吞掉
+  const norm = createHarness({ initialTitle: '实现 | Smart Title 插件改造', configPatch: { separatorNormalize: true, stripCjkLatinSpace: true } });
   try {
     writeTranscript(norm.transcriptPath, [{ role: 'user', text: '继续改造 Smart Title 插件' }]);
-    norm.engine.generateTitleImpl = async () => ({ decision: 'rewrite', title: '实现｜Smart Title 插件改造', normalizedFromKeep: true, model: 'mock-flash' });
+    norm.setNextModelTitle('实现｜Smart Title插件改造');
     const r = await norm.engine.processConversation({ conversationId: 'conv-1', transcriptPath: norm.transcriptPath });
     assert.equal(r.action, 'updated');
-    assert.equal(norm.titles.get('conv-1'), '实现｜Smart Title 插件改造');
+    assert.equal(norm.titles.get('conv-1'), '实现｜Smart Title插件改造');
   } finally {
     norm.cleanup();
+  }
+
+  // 短首句生成带 ｜ 标题后，不应被重新识别为宿主首句兜底
+  const shortAuto = createHarness({ initialTitle: '', configPatch: { updateMode: 'fallback-only' } });
+  try {
+    writeTranscript(shortAuto.transcriptPath, [{ role: 'user', text: '实现登录功能' }]);
+    shortAuto.setNextModelTitle('实现｜登录功能');
+    const r1 = await shortAuto.engine.processConversation({ conversationId: 'conv-1', transcriptPath: shortAuto.transcriptPath });
+    assert.equal(r1.action, 'updated');
+    shortAuto.advanceSec(600);
+    writeTranscript(shortAuto.transcriptPath, [{ role: 'user', text: '实现登录功能' }, { role: 'user', text: '补充单测' }]);
+    const r2 = await shortAuto.engine.processConversation({ conversationId: 'conv-1', transcriptPath: shortAuto.transcriptPath });
+    assert.equal(r2.action, 'skipped');
+    assert.equal(r2.reason, 'already-has-title');
+    assert.equal(shortAuto.getModelCalls(), 1);
+  } finally {
+    shortAuto.cleanup();
+  }
+
+  // 配置在等待 LS 或主模型重试前损坏/消失时，立即拦截且不消耗预算
+  const raceDir = mkdtempSync(join(tmpdir(), 'agy-st-cfgrace-'));
+  try {
+    const nowMs = 1_700_000_000_000;
+    const stateStore = new StateStore(join(raceDir, 'state.json'), join(raceDir, 'activity.jsonl'), () => nowMs);
+    const transcriptPath = join(raceDir, 'transcript.jsonl');
+    writeTranscript(transcriptPath, [{ role: 'user', text: '排查配置竞态' }]);
+    let snap = { config: { ...createDefaultConfig(), provider: 'openai-compatible', openai: { baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen', fallbackModel: 'qwen2', apiKey: '', apiKeyFile: '', apiKeyEnv: '', thinkingMode: 'default', extraHeaders: {} } }, exists: true, error: '' };
+    let httpAttempts = 0;
+    let corruptDuringGetConv = true;
+    const engine = new TitleEngine({
+      getConfigState: () => snap,
+      stateStore,
+      apiClient: {
+        isConfigured: () => true,
+        async getConversation(cid) {
+          if (corruptDuringGetConv) {
+            corruptDuringGetConv = false;
+            snap = { ...snap, error: 'config.json 损坏' };
+          }
+          return { id: cid, metadata: {}, annotations: {}, state: {} };
+        },
+        async updateTitle() {},
+      },
+      env: { AGY_SMART_TITLE_DATA_DIR: raceDir },
+      nowFn: () => nowMs,
+      generateTitleImpl: async (_c, _in, { onBeforeRequest }) => {
+        onBeforeRequest();
+        httpAttempts += 1;
+        // 模拟主模型失败后，备用模型请求前配置文件消失
+        snap = { config: createDefaultConfig(), exists: false, error: '' };
+        onBeforeRequest();
+        httpAttempts += 1;
+        return { decision: 'rewrite', title: '不应该发出的标题', model: 'qwen2' };
+      },
+    });
+    const rCorrupt = await engine.processConversation({ conversationId: 'conv-1', transcriptPath, force: true });
+    assert.equal(rCorrupt.reason, 'config-invalid');
+    assert.equal(httpAttempts, 0);
+    assert.equal(stateStore.getBudgetSnapshot().callsToday, 0);
+
+    // 恢复正常后再试一次：主模型记 1 笔，备用模型前因配置消失被拦截，不记第 2 笔也不发第 2 次请求
+    snap = { ...snap, error: '', exists: true };
+    const rMissing = await engine.processConversation({ conversationId: 'conv-1', transcriptPath, force: true });
+    assert.equal(rMissing.reason, 'config-missing');
+    assert.equal(httpAttempts, 1);
+    assert.equal(stateStore.getBudgetSnapshot().callsToday, 1);
+  } finally {
+    rmSync(raceDir, { recursive: true, force: true });
   }
 });
 
