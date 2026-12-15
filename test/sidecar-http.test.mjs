@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { callSidecarCli, syncPluginFiles, uninstallPlugin } from '../lib/install-cli.mjs';
 import { writeJsonAtomic } from '../lib/paths.mjs';
+import { generateTitle } from '../lib/providers.mjs';
 import { readRecentActivities } from '../lib/state.mjs';
 import { createSidecarRuntime } from '../sidecars/smart_title/main.mjs';
 
@@ -33,6 +34,13 @@ test('stop-hook skips when paused and queues normal Stop events when enabled', a
 
     writeJsonAtomic(join(dir, 'config.json'), { enabled: true, provider: 'gemini-api' });
     assert.equal((await runStopHook(dir, payload)).trim(), '{}');
+    assert.deepEqual(readdirSync(join(dir, 'queue')), ['conv-hook-1.json']);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'queue', 'conv-hook-1.json'), 'utf8')).hadConfigFile, true);
+
+    // H4：config.json 消失后重复触发同一会话或新会话，均不得把 hadConfigFile: true 覆盖为 false 也不得新增无标记入队项
+    rmSync(join(dir, 'config.json'), { force: true });
+    await runStopHook(dir, payload);
+    await runStopHook(dir, JSON.stringify({ conversationId: 'conv-hook-0', transcriptPath: join(dir, 't.jsonl'), terminationReason: 'NO_TOOL_CALL' }));
     assert.deepEqual(readdirSync(join(dir, 'queue')), ['conv-hook-1.json']);
     assert.equal(JSON.parse(readFileSync(join(dir, 'queue', 'conv-hook-1.json'), 'utf8')).hadConfigFile, true);
 
@@ -380,9 +388,15 @@ test('config disappearance blocks restarted queue drain, panel endpoints, and co
   }) + '\n', 'utf8');
   const queueDir = join(dir, 'queue');
   mkdirSync(queueDir, { recursive: true });
-  // 模拟 Stop Hook 在本机 OpenAI config.json 存在时入队，随后 config.json 消失、Sidecar 重启消费队列
-  writeJsonAtomic(join(queueDir, 'conv-q.json'), {
-    conversationId: 'conv-q',
+  // 模拟 Stop Hook 在本机 OpenAI config.json 存在时入队 conv-z，随后 config.json 消失，且另有一个排在前面的 conv-a 队列项
+  writeJsonAtomic(join(queueDir, 'conv-a.json'), {
+    conversationId: 'conv-a',
+    transcriptPath,
+    hadConfigFile: false,
+    queuedAt: Date.now(),
+  });
+  writeJsonAtomic(join(queueDir, 'conv-z.json'), {
+    conversationId: 'conv-z',
     transcriptPath,
     hadConfigFile: true,
     queuedAt: Date.now(),
@@ -447,6 +461,46 @@ test('config disappearance blocks restarted queue drain, panel endpoints, and co
       });
       assert.equal(rTest.status, 400);
       assert.equal(testCalls, 1);
+
+      // L5：连通测试主模型失败期间既切换网关又删除旧 Key 文件，必须按配置变更返回 409 而非旧 Key 缺失 502
+      const oldKeyFile = join(dir, 'old-gw.key');
+      writeFileSync(oldKeyFile, 'sk-old-gw-key\n', 'utf8');
+      writeJsonAtomic(join(dir, 'config.json'), {
+        enabled: true,
+        provider: 'openai-compatible',
+        openai: { baseUrl: 'https://gw-a.invalid/v1', model: 'primary', fallbackModel: 'backup', apiKeyFile: oldKeyFile },
+      });
+      let gwCalls = 0;
+      const rtSwitch = createSidecarRuntime({
+        env: { AGY_SMART_TITLE_DATA_DIR: dir },
+        uiToken: 'ui-tok-3',
+        wakeToken: 'wake-tok-3',
+        generateTitleImpl: (cfg, input, deps) => generateTitle(cfg, input, {
+          ...deps,
+          fetchImpl: async () => {
+            gwCalls += 1;
+            rmSync(oldKeyFile, { force: true });
+            writeJsonAtomic(join(dir, 'config.json'), {
+              enabled: true,
+              provider: 'openai-compatible',
+              openai: { baseUrl: 'https://gw-b.invalid/v1', model: 'primary', fallbackModel: 'backup', apiKey: 'sk-new-gw' },
+            });
+            return { ok: false, status: 503, text: async () => 'unavailable' };
+          },
+        }),
+      });
+      const started3 = await rtSwitch.start(0);
+      try {
+        const rSw = await fetch(`http://127.0.0.1:${started3.port}/api/test`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'ui-tok-3' },
+          body: '{}',
+        });
+        assert.equal(rSw.status, 409);
+        assert.equal(gwCalls, 1);
+      } finally {
+        await rtSwitch.stop();
+      }
     } finally {
       await rtTest.stop();
     }

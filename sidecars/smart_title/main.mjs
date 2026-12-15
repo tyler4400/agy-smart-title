@@ -132,6 +132,7 @@ export function createSidecarRuntime({
       seenConfigFile = true;
       return snap;
     }
+    if (!seenConfigFile) scanQueueForConfigHistory();
     if (seenConfigFile) {
       return {
         config: { ...snap.config, enabled: false },
@@ -161,6 +162,21 @@ export function createSidecarRuntime({
   let drainingQueue = false;
   let stopping = false;
 
+  // 扫描队列目录（含 .processing.* 孤儿文件），只要任一待处理项记录过 config.json 存在，立即激活配置消失保护
+  function scanQueueForConfigHistory() {
+    if (seenConfigFile) return;
+    try {
+      if (!existsSync(paths.queueDir)) return;
+      for (const name of readdirSync(paths.queueDir)) {
+        if (!name.includes('.json')) continue;
+        if (readJsonSafe(join(paths.queueDir, name), null)?.hadConfigFile) {
+          seenConfigFile = true;
+          return;
+        }
+      }
+    } catch {}
+  }
+
   // 仅回收超时超过 90 秒的僵尸 .processing.* 文件，避免热重载窗口期抢占旧实例仍在处理的活跃任务
   const STALE_PROCESSING_MS = 90_000;
   function recoverOrphanQueueFiles() {
@@ -175,8 +191,19 @@ export function createSidecarRuntime({
         const original = join(paths.queueDir, match[1]);
         const orphan = join(paths.queueDir, name);
         try {
-          if (existsSync(original)) unlinkSync(orphan);
-          else renameSync(orphan, original);
+          const orphanItem = readJsonSafe(orphan, null);
+          if (orphanItem?.hadConfigFile) seenConfigFile = true;
+          if (existsSync(original)) {
+            if (orphanItem?.hadConfigFile) {
+              const origItem = readJsonSafe(original, null);
+              if (origItem && !origItem.hadConfigFile) {
+                writeJsonAtomic(original, { ...origItem, hadConfigFile: true });
+              }
+            }
+            unlinkSync(orphan);
+          } else {
+            renameSync(orphan, original);
+          }
         } catch {}
       }
     } catch {}
@@ -187,6 +214,8 @@ export function createSidecarRuntime({
     drainingQueue = true;
     try {
       ensureDir(paths.queueDir);
+      // 消费整批队列前先扫描所有文件的 hadConfigFile 证据，避免按字母序先跑其他会话绕过配置消失保护
+      scanQueueForConfigHistory();
       const files = readdirSync(paths.queueDir)
         .filter((name) => name.endsWith('.json'))
         .sort();
@@ -298,7 +327,7 @@ export function createSidecarRuntime({
     const prompt = getPromptRules(config);
     const startFingerprint = getConfigTargetFingerprint(config);
     const testSecrets = collectConfigSecrets(config, env);
-    const onBeforeRequest = () => {
+    const onCheckConfig = () => {
       const live = getConfigState();
       if (live.error) {
         const err = new Error(live.error);
@@ -321,7 +350,7 @@ export function createSidecarRuntime({
         targetLanguage: config.language,
         titleLength: config.titleLength,
         customRules: prompt.rules,
-      }, { env, onBeforeRequest });
+      }, { env, onCheckConfig, onBeforeRequest: onCheckConfig });
     } catch (err) {
       const status = err?.noRequestSent && (err.statusCode === 400 || err.statusCode === 409) ? err.statusCode : 502;
       return {
@@ -593,6 +622,7 @@ export function createSidecarRuntime({
     }, { mode: 0o600 });
 
     recoverOrphanQueueFiles();
+    scanQueueForConfigHistory();
     void drainQueue();
     pollTimer = setInterval(() => {
       if (!isLatestInstance()) {

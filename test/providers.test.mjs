@@ -257,12 +257,18 @@ test('config loads xAI preset, apiKeyFile, prompt rules, invalid files and enabl
     assert.throws(() => setEnabledFlag(configPath, true), /不是合法/);
     assert.equal(readFileSync(configPath, 'utf8'), '{ "provider": "gemini-api", ');
 
-    // 旧版 main-model、未知 provider、非布尔 enabled：不静默改写成会外发的默认引擎，且不把任意对象序列化进错误
+    // 旧版 main-model、未知 provider、非布尔 enabled 及关键路由/凭据字段非法类型：暂停并报错，不回落默认地址或默认环境变量
     for (const [raw, pattern] of [
       [{ provider: 'main-model' }, /main-model/],
       [{ provider: 'gemnii-api' }, /不支持的 provider/],
       [{ provider: { apiKey: 'sk-never-leak-obj' } }, /object/],
       [{ enabled: 'false' }, /enabled/],
+      [{ proxyMode: 'socks5' }, /proxyMode/],
+      [{ proxyUrl: ['http://127.0.0.1:7890'] }, /proxyUrl/],
+      [{ provider: 'gemini-api', gemini: { baseUrl: ['https://private-gateway.example/v1beta'], apiKeyFile: 'private.key' } }, /gemini\.baseUrl/],
+      [{ provider: 'gemini-api', gemini: { apiKeyFile: ['private.key'] } }, /gemini\.apiKeyFile/],
+      [{ provider: 'openai-compatible', openai: { extraHeaders: ['bad'] } }, /openai\.extraHeaders/],
+      [{ provider: 'openai-compatible', openai: 'bad-section' }, /openai 必须是 JSON 对象/],
     ]) {
       writeFileSync(configPath, JSON.stringify(raw), 'utf8');
       const detailed = loadConfigDetailed(configPath);
@@ -481,6 +487,22 @@ test('key rotation mid-request still redacts old key, step-down re-reads key fil
     assert.equal(timeoutAttempts, 2);
     assert.equal(out.usedFallback, true);
     assert.equal(out.title, '问题｜桌面端应用启动fetch failed报错排查');
+
+    // 5. <keep/> 触发去空格改写时同样执行最终显示宽度截断，与直接 <title> 改写保持一致
+    const keepTrunc = await generateTitle(timeoutCfg, {
+      excerpt: '{}',
+      targetLanguage: 'zh-CN',
+      currentTitle: '问题｜桌面端应用启动 fetch failed 报错排查及解决方案',
+      keepMode: 'follow',
+    }, {
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ model: 'primary', choices: [{ message: { content: '<keep/>' } }] }),
+      }),
+    });
+    assert.equal(keepTrunc.decision, 'rewrite');
+    assert.equal(keepTrunc.title, '问题｜桌面端应用启动fetch failed报错排查');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -467,6 +467,80 @@ test('config errors block even forced renames, forced renames keep newly added l
   } finally {
     rmSync(raceDir, { recursive: true, force: true });
   }
+
+  // M8：请求在本地被拒绝（缺协议 baseUrl、非本机 HTTP、不支持的 socks5 代理）不得消耗模型预算
+  for (const badPatch of [
+    { openai: { baseUrl: 'gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
+    { openai: { baseUrl: 'http://gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
+    { proxyMode: 'custom', proxyUrl: 'socks5://127.0.0.1:1080', openai: { baseUrl: 'https://gateway.invalid/v1', model: 'm', apiKey: 'sk-test' } },
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-st-localrej-'));
+    try {
+      const nowMs = 1_700_000_000_000;
+      const stateStore = new StateStore(join(dir, 'state.json'), join(dir, 'activity.jsonl'), () => nowMs);
+      const transcriptPath = join(dir, 'transcript.jsonl');
+      writeTranscript(transcriptPath, [{ role: 'user', text: '测试本地校验失败不扣预算' }]);
+      const cfg = {
+        ...createDefaultConfig(),
+        provider: 'openai-compatible',
+        maxCallsPerDay: 1,
+        ...badPatch,
+        openai: { ...createDefaultConfig().openai, ...badPatch.openai },
+      };
+      const engine = new TitleEngine({
+        getConfig: () => cfg,
+        stateStore,
+        apiClient: {
+          isConfigured: () => true,
+          async getConversation(cid) { return { id: cid, metadata: {}, annotations: {}, state: {} }; },
+          async updateTitle() {},
+        },
+        env: { AGY_SMART_TITLE_DATA_DIR: dir },
+        nowFn: () => nowMs,
+      });
+      const r = await engine.processConversation({ conversationId: 'conv-1', transcriptPath });
+      assert.equal(r.action, 'error');
+      assert.equal(stateStore.getBudgetSnapshot().callsToday, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // M7：自动任务执行期间用户完成 锁定 -> 手改 -> 解锁 后，旧自动任务不得把会话重新锁定
+  const unlockRace = createHarness({ initialTitle: '原标题A' });
+  try {
+    writeTranscript(unlockRace.transcriptPath, [{ role: 'user', text: '测试解锁期间在途自动任务不误锁' }]);
+    const orig = unlockRace.engine.generateTitleImpl;
+    unlockRace.engine.generateTitleImpl = async (...args) => {
+      unlockRace.stateStore.upsertSession('conv-1', { userLocked: true });
+      unlockRace.titles.set('conv-1', '手改后的标题B');
+      unlockRace.stateStore.upsertSession('conv-1', { userLocked: false, lastAutoTitle: '手改后的标题B' });
+      return orig(...args);
+    };
+    const r = await unlockRace.engine.processConversation({ conversationId: 'conv-1', transcriptPath: unlockRace.transcriptPath });
+    assert.equal(r.action, 'skipped');
+    assert.equal(r.reason, 'session-state-changed');
+    assert.equal(unlockRace.titles.get('conv-1'), '手改后的标题B');
+    assert.equal(unlockRace.stateStore.getSession('conv-1')?.userLocked, false);
+  } finally {
+    unlockRace.cleanup();
+  }
+
+  // M9：空标题解锁建立空基线 ('') 后，用户手动填写的标题必须受手改保护，不得被后续自动任务覆盖
+  const emptyUnlock = createHarness({ initialTitle: '' });
+  try {
+    emptyUnlock.stateStore.upsertSession('conv-1', { userLocked: false, lastAutoTitle: '' });
+    emptyUnlock.titles.set('conv-1', '用户随后手动填写的标题');
+    writeTranscript(emptyUnlock.transcriptPath, [{ role: 'user', text: '继续对话' }]);
+    const r = await emptyUnlock.engine.processConversation({ conversationId: 'conv-1', transcriptPath: emptyUnlock.transcriptPath });
+    assert.equal(r.action, 'skipped');
+    assert.equal(r.reason, 'user-edited-locked');
+    assert.equal(emptyUnlock.titles.get('conv-1'), '用户随后手动填写的标题');
+    assert.equal(emptyUnlock.stateStore.getSession('conv-1')?.userLocked, true);
+    assert.equal(emptyUnlock.getModelCalls(), 0);
+  } finally {
+    emptyUnlock.cleanup();
+  }
 });
 
 test('smart-follow passes currentTitle with keep mode, honors <keep/>, and applies prefix switches', async () => {

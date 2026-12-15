@@ -6,7 +6,7 @@
  *   且同步阻塞 Agent 循环；因此本脚本只做毫秒级事件落盘 + 极短唤醒 Sidecar 后立刻退出，
  *   由持有官方宿主凭据的 Sidecar 进程在后台串行完成标题生成与更新。
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { loadConfigDetailed } from '../lib/config.mjs';
@@ -76,11 +76,27 @@ async function main() {
       return;
     }
     const queueFile = join(paths.queueDir, `${safeFileId(conversationId)}.json`);
+    const prevItem = readJsonSafe(queueFile, null);
+    // config.json 当前缺失但队列中已有历史项记录过配置文件存在：说明配置已消失，直接跳过不入队且不覆盖原有标记
+    let queueSawConfigFile = Boolean(prevItem?.hadConfigFile);
+    if (!exists && !queueSawConfigFile && existsSync(paths.queueDir)) {
+      for (const name of readdirSync(paths.queueDir)) {
+        if (!name.includes('.json')) continue;
+        if (readJsonSafe(join(paths.queueDir, name), null)?.hadConfigFile) {
+          queueSawConfigFile = true;
+          break;
+        }
+      }
+    }
+    if (!exists && queueSawConfigFile) {
+      process.stdout.write('{}\n');
+      return;
+    }
     writeJsonAtomic(queueFile, {
       conversationId,
       transcriptPath: typeof payload.transcriptPath === 'string' ? payload.transcriptPath : '',
       lastUserInput: typeof payload.lastUserInput === 'string' ? payload.lastUserInput.slice(0, 300) : '',
-      hadConfigFile: exists,
+      hadConfigFile: Boolean(exists || queueSawConfigFile),
       queuedAt: Date.now(),
     });
     const runtime = readJsonSafe(paths.runtimePath, null);
